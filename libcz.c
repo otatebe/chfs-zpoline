@@ -1038,6 +1038,14 @@ static long clone_pid;
 static long
 hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 {
+	/*
+	 * vfork shares the memory and the stack with the parent.  The child
+	 * returns through this hook and calls chfs_init_margo(), which
+	 * overwrites the stack and the margo state of the parent.  Use fork
+	 * instead, which is a valid implementation of vfork.
+	 */
+	if (a1 == SYS_vfork)
+		a1 = SYS_fork;
 	clone_pid = next_sys_call(a1, a2, a3, a4, a5, a6, a7);
 
 	++clone_called;
