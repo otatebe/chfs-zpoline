@@ -1134,11 +1134,14 @@ hook_newfstatat(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 static int clone_called = 0;
 static long clone_pid;
 static pid_t chfs_pid;	/* process that initializes CHFS */
+/* number of children of clone with CLONE_VM that may be running, see below */
+static int spawn_active = 0;
 
 static long
 hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 {
-	int new_process;
+	int new_process, vm_child;
+	uint64_t flags = 0;
 
 	/*
 	 * vfork shares the memory and the stack with the parent.  The child
@@ -1148,13 +1151,26 @@ hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 	 */
 	if (a1 == SYS_vfork)
 		a1 = SYS_fork;
+	if (a1 == SYS_clone)
+		flags = a2;
+	else if (a1 == SYS_clone3)
+		flags = *(uint64_t *)a2;
 	/* a new process, not a thread */
-	new_process = a1 == SYS_fork ||
-		(a1 == SYS_clone && !(a2 & CLONE_VM)) ||
-		(a1 == SYS_clone3 && !(*(uint64_t *)a2 /* flags */ & CLONE_VM));
+	new_process = a1 == SYS_fork || !(flags & CLONE_VM);
+	/*
+	 * a new process sharing the memory, such as posix_spawn.  The child
+	 * returns to the caller directly without returning here.  While it
+	 * is running, hook_function() checks the process ID.  It is running
+	 * until the parent returns with CLONE_VFORK, otherwise it is unknown.
+	 */
+	vm_child = !new_process && !(flags & CLONE_THREAD);
 	if (new_process)
 		chfs_fork_prepare();
+	else if (vm_child)
+		__atomic_add_fetch(&spawn_active, 1, __ATOMIC_SEQ_CST);
 	clone_pid = next_sys_call(a1, a2, a3, a4, a5, a6, a7);
+	if (vm_child && (clone_pid < 0 || (flags & CLONE_VFORK)))
+		__atomic_sub_fetch(&spawn_active, 1, __ATOMIC_SEQ_CST);
 
 	++clone_called;
 	if (clone_pid == 0) {
@@ -1316,26 +1332,6 @@ hook_exec(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 	int rfd, i, fd;
 	char **envp;
 	long ret;
-
-	/*
-	 * The child of clone with CLONE_VM, such as posix_spawn, shares the
-	 * memory of the parent, and should not change the state of the parent.
-	 * File descriptors of CHFS are not inherited, but are replaced by
-	 * /dev/null with O_PATH not to be reused in the new program.
-	 */
-	if (getpid() != chfs_pid) {
-		for (i = 0; i < fd_num; ++i) {
-			if (fd_list[i].fd == -1 || fd_list[i].cloexec ||
-				!is_dev_null(i, 0))
-				continue;
-			fd = open("/dev/null", O_PATH|O_CLOEXEC);
-			if (fd == -1)
-				continue;
-			dup3(fd, i, 0);
-			close(fd);
-		}
-		return (next_sys_call(a1, a2, a3, a4, a5, a6, a7));
-	}
 
 	rfd = exec_export();
 	/* write back, and release the slots except exported ones */
@@ -1523,12 +1519,105 @@ hook_statx(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 	return (next_sys_call(a1, a2, a3, a4, a5, a6, a7));
 }
 
+/*
+ * The child of clone with CLONE_VM but without CLONE_THREAD, such as
+ * posix_spawn, shares the memory of the parent until exec, and should not
+ * change the state of the parent nor call libchfs.  It does not share the
+ * file descriptor table.  System calls are sent to the kernel except the
+ * following.  A file descriptor of CHFS duplicated or changed by the child
+ * is replaced by /dev/null with O_PATH, which fails by EBADF.  At exec, file
+ * descriptors of CHFS not changed by the child are also replaced unless
+ * FD_CLOEXEC is set.  They are not inherited by the new program, but the
+ * numbers are not reused there.
+ */
+
+/* a file descriptor of CHFS not changed by the child */
+static int
+spawn_is_chfs_fd(int fd)
+{
+	int flags;
+
+	if (fd < 0 || fd >= fd_num || fd_list[fd].fd == -1)
+		return (0);
+	flags = fcntl(fd, F_GETFD);
+	return (flags != -1 && (flags & FD_CLOEXEC) && is_dev_null(fd, 0));
+}
+
+/* replaces newfd, or a new file descriptor >= min if newfd < 0 */
+static int
+spawn_placeholder(int newfd, int min, int cloexec)
+{
+	int fd = open("/dev/null", O_PATH|O_CLOEXEC), ret;
+
+	if (fd == -1)
+		return (-errno);
+	if (newfd >= 0)
+		ret = dup3(fd, newfd, cloexec ? O_CLOEXEC : 0);
+	else
+		ret = fcntl(fd, cloexec ? F_DUPFD_CLOEXEC : F_DUPFD, min);
+	if (ret == -1)
+		ret = -errno;
+	close(fd);
+	return (ret);
+}
+
+static long
+hook_spawn_child(long a1, long a2, long a3, long a4, long a5, long a6,
+	long a7)
+{
+	int i;
+
+	switch (a1) {
+	case SYS_dup:
+		if (spawn_is_chfs_fd(a2))
+			return (spawn_placeholder(-1, 0, 0));
+		break;
+	case SYS_dup2:
+	case SYS_dup3:
+		if (a2 != a3 && spawn_is_chfs_fd(a2))
+			return (spawn_placeholder(a3, 0,
+				a1 == SYS_dup3 && (a4 & O_CLOEXEC)));
+		break;
+	case SYS_fcntl:
+		if (!spawn_is_chfs_fd(a2))
+			break;
+		switch (a3) {
+		case F_DUPFD:
+		case F_DUPFD_CLOEXEC:
+			return (spawn_placeholder(-1, a4,
+				a3 == F_DUPFD_CLOEXEC));
+		case F_GETFD:
+			return (fd_list[a2].cloexec ? FD_CLOEXEC : 0);
+		case F_SETFD:
+			return (spawn_placeholder(a2, 0, a4 & FD_CLOEXEC) < 0 ?
+				-EBADF : 0);
+		}
+		break;
+	case SYS_ioctl:
+		if ((a3 == FIOCLEX || a3 == FIONCLEX) && spawn_is_chfs_fd(a2))
+			return (spawn_placeholder(a2, 0, a3 == FIOCLEX) < 0 ?
+				-EBADF : 0);
+		break;
+	case SYS_execve:
+	case SYS_execveat:
+		for (i = 0; i < fd_num; ++i)
+			if (!fd_list[i].cloexec && spawn_is_chfs_fd(i))
+				spawn_placeholder(i, 0, 0);
+		break;
+	}
+	return (next_sys_call(a1, a2, a3, a4, a5, a6, a7));
+}
+
 static long
 hook_function(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 {
 	_DEBUG(printf("hook[%d]: %s(%ld, %ld, %ld, %ld, %ld, %ld)\n",
 		getpid(), syscall_string(a1), a2, a3, a4, a5, a6, a7));
 	_DEBUG(fflush(stdout));
+
+	if (__atomic_load_n(&spawn_active, __ATOMIC_SEQ_CST) > 0 &&
+		getpid() != chfs_pid)
+		return (hook_spawn_child(a1, a2, a3, a4, a5, a6, a7));
 
 	switch (a1) {
 	case SYS_read:
