@@ -1062,9 +1062,15 @@ hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 	++clone_called;
 	if (clone_pid == 0) {
 		chfs_pid = getpid();
+		/* before chfs_init_margo(), which may use the fd table */
+		chfs_fork_child();
 		chfs_init_margo();
-	} else if (clone_pid < 0 && new_process)
-		chfs_fork_cancel();
+	} else if (new_process) {
+		if (clone_pid < 0)
+			chfs_fork_cancel();
+		else
+			chfs_fork_parent();
+	}
 	return (clone_pid);
 }
 
