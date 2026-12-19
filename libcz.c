@@ -5,6 +5,8 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <sys/syscall.h>
+#include <sched.h>
+#include <stdint.h>
 #include <unistd.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -1034,10 +1036,13 @@ hook_newfstatat(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 
 static int clone_called = 0;
 static long clone_pid;
+static pid_t chfs_pid;	/* process that initializes CHFS */
 
 static long
 hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 {
+	int new_process;
+
 	/*
 	 * vfork shares the memory and the stack with the parent.  The child
 	 * returns through this hook and calls chfs_init_margo(), which
@@ -1046,12 +1051,41 @@ hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 	 */
 	if (a1 == SYS_vfork)
 		a1 = SYS_fork;
+	/* a new process, not a thread */
+	new_process = a1 == SYS_fork ||
+		(a1 == SYS_clone && !(a2 & CLONE_VM)) ||
+		(a1 == SYS_clone3 && !(*(uint64_t *)a2 /* flags */ & CLONE_VM));
+	if (new_process)
+		chfs_fork_prepare();
 	clone_pid = next_sys_call(a1, a2, a3, a4, a5, a6, a7);
 
 	++clone_called;
-	if (clone_pid == 0)
+	if (clone_pid == 0) {
+		chfs_pid = getpid();
+		/* before chfs_init_margo(), which may use the fd table */
+		chfs_fork_child();
 		chfs_init_margo();
+	} else if (new_process) {
+		if (clone_pid < 0)
+			chfs_fork_cancel();
+		else
+			chfs_fork_parent();
+	}
 	return (clone_pid);
+}
+
+/* exec and exit_group */
+static long
+hook_exec(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
+{
+	/*
+	 * file descriptors of CHFS are closed by exec and exit without close.
+	 * The child of clone with CLONE_VM, such as posix_spawn, shares the
+	 * memory of the parent, and should not change the state of the parent.
+	 */
+	if (getpid() == chfs_pid)
+		chfs_exec_prepare();
+	return (next_sys_call(a1, a2, a3, a4, a5, a6, a7));
 }
 
 static void
@@ -1173,6 +1207,10 @@ hook_function(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 	case SYS_vfork:
 	case SYS_clone3:
 		return (hook_clone(a1, a2, a3, a4, a5, a6, a7));
+	case SYS_execve:
+	case SYS_execveat:
+	case SYS_exit_group:
+		return (hook_exec(a1, a2, a3, a4, a5, a6, a7));
 	case SYS_fcntl:
 		return (hook_fcntl(a1, a2, a3, a4, a5, a6, a7));
 	case SYS_flock:
@@ -1293,6 +1331,7 @@ __hook_init(long placeholder __attribute__((unused)),
 {
 	hook_init();
 	chfs_init(NULL);
+	chfs_pid = getpid();
 	real_next_sys_call = *((syscall_fn_t *) sys_call_hook_ptr);
 	*((syscall_fn_t *) sys_call_hook_ptr) = hook_function;
 	return (0);
