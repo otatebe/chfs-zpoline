@@ -1161,7 +1161,8 @@ hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 	 * a new process sharing the memory, such as posix_spawn.  The child
 	 * returns to the caller directly without returning here.  While it
 	 * is running, hook_function() checks the process ID.  It is running
-	 * until the parent returns with CLONE_VFORK, otherwise it is unknown.
+	 * until the parent returns with CLONE_VFORK, otherwise it is unknown
+	 * and the process ID is always checked after that.
 	 */
 	vm_child = !new_process && !(flags & CLONE_THREAD);
 	if (new_process)
@@ -1175,6 +1176,8 @@ hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 	++clone_called;
 	if (clone_pid == 0) {
 		chfs_pid = getpid();
+		/* the child of fork has no other thread */
+		spawn_active = 0;
 		/* before chfs_init_margo(), which may use the fd table */
 		chfs_fork_child();
 		chfs_init_margo();
@@ -1340,7 +1343,7 @@ hook_exec(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 	long ret;
 
 	rfd = exec_export();
-	/* write back, and release the slots except exported ones */
+	/* write back, and release the slots, which the new program attaches */
 	chfs_exec_prepare();
 	exec_envp((char **)(a1 == SYS_execveat ? a5 : a4), rfd, &envp);
 	if (rfd >= 0) {
@@ -1363,6 +1366,7 @@ hook_exec(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 	ret = next_sys_call(a1, a2, a3, a4, a5, a6, a7);
 
 	/* exec fails */
+	chfs_exec_cancel();
 	if (rfd >= 0) {
 		for (i = 0; i < exec_nfds; ++i)
 			alloc_fd(exec_fds[i]);
