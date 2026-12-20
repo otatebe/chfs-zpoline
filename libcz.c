@@ -14,6 +14,8 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <errno.h>
+#include <dlfcn.h>
+#include <signal.h>
 #include <chfs.h>
 
 const char *syscall_string(int);
@@ -1137,17 +1139,60 @@ static pid_t chfs_pid;	/* process that initializes CHFS */
 /* number of children of clone with CLONE_VM that may be running, see below */
 static int spawn_active = 0;
 
+/*
+ * The child of fork of glibc in a multithreaded process cannot call
+ * chfs_init_margo() in hook_clone().  fork() of glibc takes the malloc locks
+ * of the application before the clone system call, and releases them in the
+ * child after it returns.  chfs_init_margo() creates threads, and the
+ * dynamic linker, which is shared by the namespace of libcz, allocates the
+ * TLS by malloc of the application, which waits for the locks forever.
+ * chfs_init_margo() is called by the child handler of fork registered to
+ * the libc of the application, which is called after the locks are released.
+ */
+static int atfork_registered;
+static int margo_init_pending;
+
+/* flags of the clone system call by fork() of glibc */
+#define GLIBC_FORK_FLAGS (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | SIGCHLD)
+
+static void
+atfork_child(void)
+{
+	if (margo_init_pending) {
+		margo_init_pending = 0;
+		chfs_init_margo();
+	}
+}
+
+static void
+atfork_register(void)
+{
+	int (*reg)(void (*)(void), void (*)(void), void (*)(void), void *);
+	void *h;
+
+	/* libc of the application, not of the namespace of libcz */
+	h = dlmopen(LM_ID_BASE, "libc.so.6", RTLD_NOW | RTLD_NOLOAD);
+	if (h == NULL)
+		return;
+	/* pthread_atfork() calls it, which is not in libc.so */
+	reg = (int (*)(void (*)(void), void (*)(void), void (*)(void),
+		void *))dlsym(h, "__register_atfork");
+	if (reg != NULL && reg(NULL, NULL, atfork_child, NULL) == 0)
+		atfork_registered = 1;
+}
+
 static long
 hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 {
-	int new_process, vm_child;
+	int new_process, vm_child, glibc_fork;
 	uint64_t flags = 0;
 
 	/*
 	 * vfork shares the memory and the stack with the parent.  The child
 	 * returns through this hook and calls chfs_init_margo(), which
 	 * overwrites the stack and the margo state of the parent.  Use fork
-	 * instead, which is a valid implementation of vfork.
+	 * instead, which is a valid implementation of vfork.  vfork of glibc
+	 * does not hold the malloc locks.
 	 */
 	if (a1 == SYS_vfork)
 		a1 = SYS_fork;
@@ -1157,6 +1202,8 @@ hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 		flags = *(uint64_t *)a2;
 	/* a new process, not a thread */
 	new_process = a1 == SYS_fork || !(flags & CLONE_VM);
+	/* fork() of glibc, which calls the child handler of fork */
+	glibc_fork = a1 == SYS_clone && flags == GLIBC_FORK_FLAGS;
 	/*
 	 * a new process sharing the memory, such as posix_spawn.  The child
 	 * returns to the caller directly without returning here.  While it
@@ -1180,7 +1227,10 @@ hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 		spawn_active = 0;
 		/* before chfs_init_margo(), which may use the fd table */
 		chfs_fork_child();
-		chfs_init_margo();
+		if (glibc_fork && atfork_registered)
+			margo_init_pending = 1;	/* see atfork_child() */
+		else
+			chfs_init_margo();
 	} else if (new_process) {
 		if (clone_pid < 0)
 			chfs_fork_cancel();
@@ -1807,6 +1857,7 @@ __hook_init(long placeholder __attribute__((unused)),
 	hook_init();
 	buf = exec_import_read(&rfd);
 	chfs_init(NULL);
+	atfork_register();
 	chfs_pid = getpid();
 	shared_fd = chfs_exec_shared_fd();
 	if (buf != NULL)
