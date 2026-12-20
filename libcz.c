@@ -1186,13 +1186,16 @@ hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 {
 	int new_process, vm_child, glibc_fork;
 	uint64_t flags = 0;
+	/* not clone_pid, which may be changed by clone in other threads */
+	long pid;
 
 	/*
 	 * vfork shares the memory and the stack with the parent.  The child
 	 * returns through this hook and calls chfs_init_margo(), which
 	 * overwrites the stack and the margo state of the parent.  Use fork
 	 * instead, which is a valid implementation of vfork.  vfork of glibc
-	 * does not hold the malloc locks.
+	 * does not take the malloc locks, though another thread may hold one
+	 * of them at fork, which is not reset in the child.
 	 */
 	if (a1 == SYS_vfork)
 		a1 = SYS_fork;
@@ -1216,12 +1219,13 @@ hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 		chfs_fork_prepare();
 	else if (vm_child)
 		__atomic_add_fetch(&spawn_active, 1, __ATOMIC_SEQ_CST);
-	clone_pid = next_sys_call(a1, a2, a3, a4, a5, a6, a7);
-	if (vm_child && (clone_pid < 0 || (flags & CLONE_VFORK)))
+	pid = next_sys_call(a1, a2, a3, a4, a5, a6, a7);
+	if (vm_child && (pid < 0 || (flags & CLONE_VFORK)))
 		__atomic_sub_fetch(&spawn_active, 1, __ATOMIC_SEQ_CST);
 
+	clone_pid = pid;
 	++clone_called;
-	if (clone_pid == 0) {
+	if (pid == 0) {
 		chfs_pid = getpid();
 		/* the child of fork has no other thread */
 		spawn_active = 0;
@@ -1232,12 +1236,12 @@ hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 		else
 			chfs_init_margo();
 	} else if (new_process) {
-		if (clone_pid < 0)
+		if (pid < 0)
 			chfs_fork_cancel();
 		else
 			chfs_fork_parent();
 	}
-	return (clone_pid);
+	return (pid);
 }
 
 static long
