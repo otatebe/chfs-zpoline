@@ -5,10 +5,13 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <sys/syscall.h>
+#include <sched.h>
 #include <unistd.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <errno.h>
+#include <dlfcn.h>
+#include <signal.h>
 #include <chfs.h>
 
 const char *syscall_string(int);
@@ -1035,14 +1038,63 @@ hook_newfstatat(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 static int clone_called = 0;
 static long clone_pid;
 
+/*
+ * The child of fork of glibc in a multithreaded process cannot call
+ * chfs_init_margo() in hook_clone().  fork() of glibc takes the malloc locks
+ * of the application before the clone system call, and releases them in the
+ * child after it returns.  chfs_init_margo() creates threads, and the
+ * dynamic linker, which is shared by the namespace of libcz, allocates the
+ * TLS by malloc of the application, which waits for the locks forever.
+ * chfs_init_margo() is called by the child handler of fork registered to
+ * the libc of the application, which is called after the locks are released.
+ */
+static int atfork_registered;
+static int margo_init_pending;
+
+/* flags of the clone system call by fork() of glibc */
+#define GLIBC_FORK_FLAGS (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | SIGCHLD)
+
+static void
+atfork_child(void)
+{
+	if (margo_init_pending) {
+		margo_init_pending = 0;
+		chfs_init_margo();
+	}
+}
+
+static void
+atfork_register(void)
+{
+	int (*reg)(void (*)(void), void (*)(void), void (*)(void), void *);
+	void *h;
+
+	/* libc of the application, not of the namespace of libcz */
+	h = dlmopen(LM_ID_BASE, "libc.so.6", RTLD_NOW | RTLD_NOLOAD);
+	if (h == NULL)
+		return;
+	/* pthread_atfork() calls it, which is not in libc.so */
+	reg = (int (*)(void (*)(void), void (*)(void), void (*)(void),
+		void *))dlsym(h, "__register_atfork");
+	if (reg != NULL && reg(NULL, NULL, atfork_child, NULL) == 0)
+		atfork_registered = 1;
+}
+
 static long
 hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 {
+	/* fork() of glibc, which calls the child handler of fork */
+	int glibc_fork = a1 == SYS_clone && a2 == GLIBC_FORK_FLAGS;
+
 	clone_pid = next_sys_call(a1, a2, a3, a4, a5, a6, a7);
 
 	++clone_called;
-	if (clone_pid == 0)
-		chfs_init_margo();
+	if (clone_pid == 0) {
+		if (glibc_fork && atfork_registered)
+			margo_init_pending = 1;	/* see atfork_child() */
+		else
+			chfs_init_margo();
+	}
 	return (clone_pid);
 }
 
@@ -1285,6 +1337,7 @@ __hook_init(long placeholder __attribute__((unused)),
 {
 	hook_init();
 	chfs_init(NULL);
+	atfork_register();
 	real_next_sys_call = *((syscall_fn_t *) sys_call_hook_ptr);
 	*((syscall_fn_t *) sys_call_hook_ptr) = hook_function;
 	return (0);
