@@ -1328,7 +1328,8 @@ exec_export(void)
 		return (-1);
 	if ((exported = calloc(fd_num, 1)) == NULL)
 		return (-1);
-	rfd = memfd_create(EXEC_MEMFD, 0);
+	/* FD_CLOEXEC is cleared just before exec, see hook_exec() */
+	rfd = memfd_create(EXEC_MEMFD, MFD_CLOEXEC);
 	if (rfd == -1) {
 		free(exported);
 		return (-1);
@@ -1402,6 +1403,8 @@ hook_exec(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 	chfs_exec_prepare();
 	exec_envp((char **)(a1 == SYS_execveat ? a5 : a4), rfd, &envp);
 	if (rfd >= 0) {
+		/* not to be inherited by exec in other threads before this */
+		fcntl(rfd, F_SETFD, 0);
 		if (exec_shared_fd >= 0)
 			fcntl(exec_shared_fd, F_SETFD, 0);
 		for (i = 0; i < exec_nfds; ++i) {
@@ -1476,7 +1479,8 @@ static void
 exec_import(char *buf, int rfd)
 {
 	char *p = buf, *s;
-	int fd, fd2, n, i, nmap = 0, *map_old = NULL, *map_new = NULL;
+	int fd, fd2, n, i, nmap = 0;
+	struct { int old, new; } *map = NULL, *t;
 	size_t len;
 
 	p = strchr(p, '\n');
@@ -1485,21 +1489,23 @@ exec_import(char *buf, int rfd)
 		if (sscanf(p, "F %d %zu\n%n", &fd2, &len, &n) == 2 && n > 0) {
 			if (strlen(p + n) < len)
 				break;
-			s = strndup(p + n, len);
-			map_old = realloc(map_old, (nmap + 1) * sizeof(int));
-			map_new = realloc(map_new, (nmap + 1) * sizeof(int));
-			if (s == NULL || map_old == NULL || map_new == NULL)
+			t = realloc(map, (nmap + 1) * sizeof(*map));
+			if (t == NULL)
 				break;
-			map_old[nmap] = fd2;
-			map_new[nmap++] = chfs_fd_import(s);
+			map = t;
+			s = strndup(p + n, len);
+			if (s == NULL)
+				break;
+			map[nmap].old = fd2;
+			map[nmap++].new = chfs_fd_import(s);
 			free(s);
 			p += n + len;
 		} else if (sscanf(p, "M %d %d\n%n", &fd, &fd2, &n) == 2 &&
 			n > 0) {
-			for (i = 0; i < nmap && map_old[i] != fd2; ++i)
+			for (i = 0; i < nmap && map[i].old != fd2; ++i)
 				;
-			if (i < nmap && map_new[i] >= 0 && is_dev_null(fd, 1)) {
-				fd2 = map_new[i];
+			if (i < nmap && map[i].new >= 0 && is_dev_null(fd, 1)) {
+				fd2 = map[i].new;
 				if (alloc_fd_list((fd > fd2 ? fd : fd2) + 1)
 					== 0 && alloc_fd(fd) != -1)
 					dup_internal(fd2, fd, 0);
@@ -1510,11 +1516,10 @@ exec_import(char *buf, int rfd)
 	}
 	/* close file descriptors not used */
 	for (i = 0; i < nmap; ++i)
-		if (map_new[i] >= 0 && (map_new[i] >= fd_num ||
-			fd_list[map_new[i]].ref == 0))
-			chfs_close(map_new[i]);
-	free(map_old);
-	free(map_new);
+		if (map[i].new >= 0 && (map[i].new >= fd_num ||
+			fd_list[map[i].new].ref == 0))
+			chfs_close(map[i].new);
+	free(map);
 	free(buf);
 	close(rfd);
 }
