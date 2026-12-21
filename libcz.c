@@ -1133,6 +1133,7 @@ hook_newfstatat(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 	return (next_sys_call(a1, a2, a3, a4, a5, a6, a7));
 }
 
+/* used only by __hook_cleanup(), which is disabled */
 static int clone_called = 0;
 static long clone_pid;
 static pid_t chfs_pid;	/* process that initializes CHFS */
