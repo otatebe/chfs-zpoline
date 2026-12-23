@@ -5,7 +5,11 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
+#include <sys/mman.h>
+#include <sys/ioctl.h>
 #include <sched.h>
+#include <stdint.h>
 #include <unistd.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -134,10 +138,16 @@ is_chfs_path(char *path)
 
 #define IS_CHFS(p)	(hook_dir_len == 0 ? IS_CHFS_DFT(p) : is_chfs_path(p))
 
-/* file descriptors opened by dup2 */
+/*
+ * A file descriptor of CHFS is emulated by a file descriptor of /dev/null
+ * with FD_CLOEXEC.  fd_list[fd].fd is the file descriptor of libchfs, and
+ * fd_list[fd].cloexec is FD_CLOEXEC set by the application.  fd_list[fd].ref
+ * is the reference count of the file descriptor fd of libchfs.
+ */
 static struct {
 	int fd;	/* duplicated chfs fd */
 	int ref;
+	int cloexec;
 } *fd_list;
 static int fd_num = 0;
 
@@ -155,6 +165,7 @@ alloc_fd_list(int num)
 			for (; fd_num < 2 * num; ++fd_num) {
 				fd_list[fd_num].fd = -1;
 				fd_list[fd_num].ref = 0;
+				fd_list[fd_num].cloexec = 0;
 			}
 		}
 	}
@@ -187,19 +198,28 @@ alloc_fd_min(int min)
 	return (newfd);
 }
 
-static int
-dup_internal(int oldfd, int newfd)
+/* removes the mapping of fd to a file descriptor of libchfs */
+static void
+unmap_fd(int fd)
 {
-	int fd;
+	int fd2;
 
-	fd = fd_list[newfd].fd;
-	if (fd != -1) {
-		/* if newfd is opened, close newfd */
-		if (--fd_list[fd].ref == 0)
-			chfs_close(fd);
-		_ASSERT(fd_list[fd].ref >= 0);
-	}
+	if (fd < 0 || fd >= fd_num || (fd2 = fd_list[fd].fd) == -1)
+		return;
+	fd_list[fd].fd = -1;
+	fd_list[fd].cloexec = 0;
+	if (--fd_list[fd2].ref == 0)
+		chfs_close(fd2);
+	_ASSERT(fd_list[fd2].ref >= 0);
+}
+
+static int
+dup_internal(int oldfd, int newfd, int cloexec)
+{
+	/* if newfd is opened, close newfd */
+	unmap_fd(newfd);
 	fd_list[newfd].fd = oldfd;
+	fd_list[newfd].cloexec = cloexec;
 	++fd_list[oldfd].ref;
 	_DEBUG(printf("dup(%d, %d)\n", oldfd, newfd));
 	_DEBUG(fflush(stdout));
@@ -207,7 +227,7 @@ dup_internal(int oldfd, int newfd)
 }
 
 static int
-dup_fd(int oldfd, int min)
+dup_fd(int oldfd, int min, int cloexec)
 {
 	int newfd, max;
 
@@ -225,11 +245,11 @@ dup_fd(int oldfd, int min)
 		errno = ENOMEM;
 		return (-1);
 	}
-	return (dup_internal(oldfd, newfd));
+	return (dup_internal(oldfd, newfd, cloexec));
 }
 
 static int
-dup2_fd(int oldfd, int newfd)
+dup2_fd(int oldfd, int newfd, int cloexec)
 {
 	int max = newfd > oldfd ? newfd : oldfd;
 
@@ -244,7 +264,7 @@ dup2_fd(int oldfd, int newfd)
 	if (alloc_fd(newfd) == -1)
 		return (-1);
 
-	return (dup_internal(oldfd, newfd));
+	return (dup_internal(oldfd, newfd, cloexec));
 }
 
 static int
@@ -267,26 +287,98 @@ hook_ret(int ret, long a1)
 	return (ret);
 }
 
+/* memfd of the shared file positions to be passed by exec */
+static int shared_fd = -1;
+
 static long
 hook_dup(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 {
 	int oldfd = a2;
 
 	if (is_chfs_fd(&oldfd))
-		return (hook_ret(dup_fd(oldfd, 0), a1));
+		return (hook_ret(dup_fd(oldfd, 0, 0), a1));
 	return (next_sys_call(a1, a2, a3, a4, a5, a6, a7));
 }
 
+/* dup2 and dup3 */
 static long
 hook_dup2(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 {
 	int oldfd = a2;
 	int newfd = a3;
+	int cloexec = a1 == SYS_dup3 && (a4 & O_CLOEXEC);
+	long ret;
 
-	if (is_chfs_fd(&oldfd))
-		return (hook_ret(dup2_fd(oldfd, newfd), a1));
+	if (is_chfs_fd(&oldfd)) {
+		if (a2 == a3) {
+			if (a1 == SYS_dup3)
+				return (-EINVAL);
+			return (newfd);
+		}
+		return (hook_ret(dup2_fd(oldfd, newfd, cloexec), a1));
+	}
+	ret = next_sys_call(a1, a2, a3, a4, a5, a6, a7);
+	/* newfd of CHFS is closed */
+	if (ret >= 0)
+		unmap_fd(newfd);
+	return (ret);
+}
+
+/* FD_CLOEXEC by ioctl.  Other requests are sent to /dev/null as before */
+static long
+hook_ioctl(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
+{
+	int fd = (int)a2;
+
+	if (is_chfs_fd(&fd) && (a3 == FIOCLEX || a3 == FIONCLEX)) {
+		fd_list[a2].cloexec = a3 == FIOCLEX;
+		return (0);
+	}
 	return (next_sys_call(a1, a2, a3, a4, a5, a6, a7));
 }
+
+#ifdef SYS_close_range
+#ifndef CLOSE_RANGE_CLOEXEC
+#define CLOSE_RANGE_CLOEXEC	(1U << 2)
+#endif
+
+/*
+ * The memfd of the shared file positions is kept open not to be closed by
+ * an application closing all file descriptors before exec, such as
+ * subprocess of Python, since it is passed to a new program by exec.
+ */
+static long
+hook_close_range(long a1, long a2, long a3, long a4, long a5, long a6,
+	long a7)
+{
+	unsigned int first = a2, last = a3, flags = a4, fd;
+	int tfd = shared_fd >= 0 ? chfs_exec_shared_fd() : -1;
+	long ret;
+
+	if (tfd >= 0 && (unsigned int)tfd >= first &&
+		(unsigned int)tfd <= last && !(flags & CLOSE_RANGE_CLOEXEC)) {
+		ret = 0;
+		if ((unsigned int)tfd > first)
+			ret = next_sys_call(a1, first, tfd - 1, a4, a5, a6,
+				a7);
+		if (ret == 0 && (unsigned int)tfd < last)
+			ret = next_sys_call(a1, tfd + 1, last, a4, a5, a6,
+				a7);
+	} else
+		ret = next_sys_call(a1, a2, a3, a4, a5, a6, a7);
+	if (ret < 0)
+		return (ret);
+	for (fd = first; fd <= last && fd < (unsigned int)fd_num; ++fd) {
+		if (fd_list[fd].fd == -1)
+			continue;
+		if (flags & CLOSE_RANGE_CLOEXEC)
+			fd_list[fd].cloexec = 1;
+		else
+			unmap_fd(fd);
+	}
+	return (ret);
+}
+#endif
 
 static long
 hook_fcntl(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
@@ -298,8 +390,14 @@ hook_fcntl(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 	if (is_chfs_fd(&fd)) {
 		switch (op) {
 		case F_DUPFD:
+			return (hook_ret(dup_fd(fd, arg, 0), a1));
 		case F_DUPFD_CLOEXEC:
-			return (hook_ret(dup_fd(fd, arg), a1));
+			return (hook_ret(dup_fd(fd, arg, 1), a1));
+		case F_GETFD:
+			return (fd_list[a2].cloexec ? FD_CLOEXEC : 0);
+		case F_SETFD:
+			fd_list[a2].cloexec = (arg & FD_CLOEXEC) != 0;
+			return (0);
 		}
 		return (0);
 	}
@@ -317,7 +415,7 @@ hook_open_internal(const char *path, int flags, mode_t mode, long a1)
 		ret = chfs_open(path, flags);
 	if (ret < 0)
 		return (hook_ret(ret, a1));
-	return (hook_ret(dup_fd(ret, 0), a1));
+	return (hook_ret(dup_fd(ret, 0, (flags & O_CLOEXEC) != 0), a1));
 }
 
 static long
@@ -342,12 +440,12 @@ hook_close(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 	if (is_chfs_fd(&fd2)) {
 		if (close(fd) == -1)
 			perror("close");
-		fd_list[fd].fd = -1;
-		if (--fd_list[fd2].ref == 0)
-			chfs_close(fd2);
-		_ASSERT(fd_list[fd2].ref >= 0);
+		unmap_fd(fd);
 		return (hook_ret(0, a1));
 	}
+	/* see hook_close_range() */
+	if (fd >= 0 && fd == shared_fd && fd == chfs_exec_shared_fd())
+		return (0);
 	return (next_sys_call(a1, a2, a3, a4, a5, a6, a7));
 }
 
@@ -858,7 +956,7 @@ hook_creat(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 		ret = chfs_create(path, O_CREAT|O_WRONLY|O_TRUNC, mode);
 		if (ret < 0)
 			return (hook_ret(ret, a1));
-		return (hook_ret(dup_fd(ret, 0), a1));
+		return (hook_ret(dup_fd(ret, 0, 0), a1));
 	}
 	return (next_sys_call(a1, a2, a3, a4, a5, a6, a7));
 }
@@ -1038,6 +1136,10 @@ hook_newfstatat(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 /* used only by __hook_cleanup(), which is disabled */
 static int clone_called = 0;
 static long clone_pid;
+/* process that initializes CHFS, or the child of fork */
+static pid_t chfs_pid;
+/* number of children of clone with CLONE_VM that may be running, see below */
+static int spawn_active = 0;
 
 /*
  * The child of fork of glibc in a multithreaded process cannot call
@@ -1084,8 +1186,8 @@ atfork_register(void)
 static long
 hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 {
-	/* fork() of glibc, which calls the child handler of fork */
-	int glibc_fork = a1 == SYS_clone && a2 == GLIBC_FORK_FLAGS;
+	int new_process, vm_child, glibc_fork;
+	uint64_t flags = 0;
 	/* not clone_pid, which may be changed by clone in other threads */
 	long pid;
 
@@ -1099,17 +1201,343 @@ hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 	 */
 	if (a1 == SYS_vfork)
 		a1 = SYS_fork;
+	if (a1 == SYS_clone)
+		flags = a2;
+	else if (a1 == SYS_clone3)
+		flags = *(uint64_t *)a2;
+	/* a new process, not a thread */
+	new_process = a1 == SYS_fork || !(flags & CLONE_VM);
+	/* fork() of glibc, which calls the child handler of fork */
+	glibc_fork = a1 == SYS_clone && flags == GLIBC_FORK_FLAGS;
+	/*
+	 * a new process sharing the memory, such as posix_spawn.  The child
+	 * returns to the caller directly without returning here.  While it
+	 * is running, hook_function() checks the process ID.  It is running
+	 * until the parent returns with CLONE_VFORK, otherwise it is unknown
+	 * and the process ID is always checked after that.
+	 */
+	vm_child = !new_process && !(flags & CLONE_THREAD);
+	if (new_process)
+		chfs_fork_prepare();
+	else if (vm_child)
+		__atomic_add_fetch(&spawn_active, 1, __ATOMIC_SEQ_CST);
 	pid = next_sys_call(a1, a2, a3, a4, a5, a6, a7);
+	if (vm_child && (pid < 0 || (flags & CLONE_VFORK)))
+		__atomic_sub_fetch(&spawn_active, 1, __ATOMIC_SEQ_CST);
 
 	clone_pid = pid;
 	++clone_called;
 	if (pid == 0) {
+		chfs_pid = getpid();
+		/* the child of fork has no other thread */
+		spawn_active = 0;
+		/* before chfs_init_margo(), which may use the fd table */
+		chfs_fork_child();
 		if (glibc_fork && atfork_registered)
 			margo_init_pending = 1;	/* see atfork_child() */
 		else
 			chfs_init_margo();
+	} else if (new_process) {
+		if (pid < 0)
+			chfs_fork_cancel();
+		else
+			chfs_fork_parent();
 	}
 	return (pid);
+}
+
+static long
+hook_exit(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
+{
+	/*
+	 * file descriptors of CHFS are closed by exit without close.  The child
+	 * of clone with CLONE_VM, such as posix_spawn, shares the memory of the
+	 * parent, and should not change the state of the parent.
+	 */
+	if (getpid() == chfs_pid)
+		chfs_exec_prepare();
+	return (next_sys_call(a1, a2, a3, a4, a5, a6, a7));
+}
+
+/*
+ * File descriptors of CHFS without FD_CLOEXEC are inherited by exec.  Their
+ * state is written to a memfd, which is passed to the new program by the
+ * environment variable CHFS_EXEC_FD.  The format is
+ *
+ *	CHFS_EXEC <pid> <fd of the shared memory of file positions>
+ *	F <fd of libchfs> <length>
+ *	<state by chfs_fd_export()>
+ *	M <fd> <fd of libchfs>
+ *
+ * The emulating file descriptors are replaced by /dev/null with O_PATH,
+ * which fails by EBADF when the new program is not hooked.  Those not
+ * exported, e.g., directories, are also replaced, so that the numbers are not
+ * reused by the new program.
+ */
+#define EXEC_ENV	"CHFS_EXEC_FD"
+#define EXEC_MAGIC	"CHFS_EXEC"
+#define EXEC_MEMFD	"chfs_exec"
+#define DEV_NULL	makedev(1, 3)
+
+/* file descriptors of CHFS without FD_CLOEXEC, replaced at exec */
+static int *exec_fds, exec_nfds, exec_shared_fd;
+
+static int
+is_dev_null(int fd, int o_path)
+{
+	struct stat sb;
+	int flags;
+
+	if (fstat(fd, &sb) == -1 || !S_ISCHR(sb.st_mode) ||
+		sb.st_rdev != DEV_NULL)
+		return (0);
+	flags = fcntl(fd, F_GETFL);
+	return (flags != -1 && ((flags & O_PATH) != 0) == o_path);
+}
+
+static int
+is_memfd(int fd, const char *name)
+{
+	char p[64], l[64];
+	ssize_t s;
+
+	snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
+	s = readlink(p, l, sizeof l - 1);
+	if (s == -1)
+		return (0);
+	l[s] = '\0';
+	snprintf(p, sizeof p, "/memfd:%s ", name);
+	return (strncmp(l, p, strlen(p)) == 0);
+}
+
+/* returns the memfd of the state of inherited file descriptors, or -1 */
+static int
+exec_export(void)
+{
+	int fd, fd2, i, n = 0, nmap = 0, rfd, *t;
+	char *exported, *s;
+
+	exec_nfds = 0;
+	exec_shared_fd = -1;
+	if (fd_num == 0)
+		return (-1);
+	if ((t = realloc(exec_fds, fd_num * sizeof(int))) == NULL)
+		return (-1);
+	exec_fds = t;
+	for (fd = 0; fd < fd_num; ++fd)
+		if (fd_list[fd].fd != -1 && !fd_list[fd].cloexec &&
+			is_dev_null(fd, 0))
+			exec_fds[n++] = fd;
+	exec_nfds = n;
+	if (n == 0)
+		return (-1);
+	if ((exported = calloc(fd_num, 1)) == NULL)
+		return (-1);
+	/* FD_CLOEXEC is cleared just before exec, see hook_exec() */
+	rfd = memfd_create(EXEC_MEMFD, MFD_CLOEXEC);
+	if (rfd == -1) {
+		free(exported);
+		return (-1);
+	}
+	exec_shared_fd = chfs_exec_shared_fd();
+	dprintf(rfd, "%s %d %d\n", EXEC_MAGIC, getpid(), exec_shared_fd);
+	for (i = 0; i < n; ++i) {
+		fd2 = fd_list[exec_fds[i]].fd;
+		if (exported[fd2])
+			continue;
+		s = chfs_fd_export(fd2, exec_shared_fd >= 0);
+		if (s == NULL) {
+			exported[fd2] = 2;
+			continue;
+		}
+		dprintf(rfd, "F %d %zu\n%s\n", fd2, strlen(s), s);
+		free(s);
+		exported[fd2] = 1;
+	}
+	for (i = 0; i < n; ++i) {
+		fd = exec_fds[i];
+		fd2 = fd_list[fd].fd;
+		if (exported[fd2] != 1)
+			continue;
+		dprintf(rfd, "M %d %d\n", fd, fd2);
+		++nmap;
+	}
+	free(exported);
+	if (nmap == 0) {
+		close(rfd);
+		return (-1);
+	}
+	return (rfd);
+}
+
+/* sets envp with EXEC_ENV=rfd if rfd >= 0, or without EXEC_ENV, to *ep */
+static void
+exec_envp(char **envp, int rfd, char ***ep)
+{
+	static char env[sizeof(EXEC_ENV) + 16];
+	char **e;
+	int i, n = 0, len = strlen(EXEC_ENV);
+
+	if (envp)
+		for (; envp[n]; ++n)
+			;
+	*ep = e = malloc((n + 2) * sizeof(*e));
+	if (e == NULL)
+		return;
+	for (i = 0, n = 0; envp && envp[i]; ++i)
+		if (strncmp(envp[i], EXEC_ENV, len) != 0 ||
+			envp[i][len] != '=')
+			e[n++] = envp[i];
+	if (rfd >= 0) {
+		snprintf(env, sizeof env, "%s=%d", EXEC_ENV, rfd);
+		e[n++] = env;
+	}
+	e[n] = NULL;
+}
+
+/* execve and execveat */
+static long
+hook_exec(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
+{
+	int rfd, i, fd;
+	char **envp;
+	long ret;
+
+	rfd = exec_export();
+	/*
+	 * write back, and release the slots, which the new program attaches.
+	 * libchfs is locked until chfs_exec_cancel(), and is not called below.
+	 */
+	chfs_exec_prepare();
+	exec_envp((char **)(a1 == SYS_execveat ? a5 : a4), rfd, &envp);
+	if (rfd >= 0) {
+		/* not to be inherited by exec in other threads before this */
+		fcntl(rfd, F_SETFD, 0);
+		if (exec_shared_fd >= 0)
+			fcntl(exec_shared_fd, F_SETFD, 0);
+	}
+	for (i = 0; i < exec_nfds; ++i) {
+		fd = open("/dev/null", O_PATH|O_CLOEXEC);
+		if (fd == -1)
+			continue;
+		dup3(fd, exec_fds[i], 0);
+		close(fd);
+	}
+	if (envp != NULL) {
+		if (a1 == SYS_execveat)
+			a5 = (long)envp;
+		else
+			a4 = (long)envp;
+	}
+	ret = next_sys_call(a1, a2, a3, a4, a5, a6, a7);
+
+	/* exec fails */
+	chfs_exec_cancel();
+	for (i = 0; i < exec_nfds; ++i)
+		alloc_fd(exec_fds[i]);
+	if (rfd >= 0) {
+		if (exec_shared_fd >= 0)
+			fcntl(exec_shared_fd, F_SETFD, FD_CLOEXEC);
+		close(rfd);
+	}
+	free(envp);
+	return (ret);
+}
+
+/* reads the state of inherited file descriptors before chfs_init() */
+static char *
+exec_import_read(int *rfdp)
+{
+	char *e = getenv(EXEC_ENV), *buf;
+	int rfd, pid, tfd, n = 0;
+	struct stat sb;
+	ssize_t s, ss = 0;
+
+	if (e == NULL)
+		return (NULL);
+	rfd = atoi(e);
+	if (!is_memfd(rfd, EXEC_MEMFD) || fstat(rfd, &sb) == -1)
+		return (NULL);
+	buf = malloc(sb.st_size + 1);
+	if (buf == NULL)
+		goto close_rfd;
+	while (ss < sb.st_size) {
+		s = pread(rfd, buf + ss, sb.st_size - ss, ss);
+		if (s <= 0)
+			break;
+		ss += s;
+	}
+	buf[ss] = '\0';
+	if (sscanf(buf, EXEC_MAGIC " %d %d\n%n", &pid, &tfd, &n) != 2 ||
+		n == 0)
+		goto free_buf;
+	if (tfd >= 0 && !is_memfd(tfd, "chfs_fd_shared"))
+		tfd = -1;
+	if (pid != getpid()) {
+		/* passed through a program without the hook, which forked */
+		if (tfd >= 0)
+			close(tfd);
+		goto free_buf;
+	}
+	if (tfd >= 0)
+		chfs_exec_set_shared_fd(tfd);
+	*rfdp = rfd;
+	return (buf);
+free_buf:
+	free(buf);
+close_rfd:
+	close(rfd);
+	return (NULL);
+}
+
+/* sets up inherited file descriptors after chfs_init() */
+static void
+exec_import(char *buf, int rfd)
+{
+	char *p = buf, *s;
+	int fd, fd2, n, i, nmap = 0;
+	struct { int old, new; } *map = NULL, *t;
+	size_t len;
+
+	p = strchr(p, '\n');
+	while (p != NULL && *++p != '\0') {
+		n = 0;
+		if (sscanf(p, "F %d %zu\n%n", &fd2, &len, &n) == 2 && n > 0) {
+			if (strlen(p + n) < len)
+				break;
+			t = realloc(map, (nmap + 1) * sizeof(*map));
+			if (t == NULL)
+				break;
+			map = t;
+			s = strndup(p + n, len);
+			if (s == NULL)
+				break;
+			map[nmap].old = fd2;
+			map[nmap++].new = chfs_fd_import(s);
+			free(s);
+			p += n + len;
+		} else if (sscanf(p, "M %d %d\n%n", &fd, &fd2, &n) == 2 &&
+			n > 0) {
+			for (i = 0; i < nmap && map[i].old != fd2; ++i)
+				;
+			if (i < nmap && map[i].new >= 0 && is_dev_null(fd, 1)) {
+				fd2 = map[i].new;
+				if (alloc_fd_list((fd > fd2 ? fd : fd2) + 1)
+					== 0 && alloc_fd(fd) != -1)
+					dup_internal(fd2, fd, 0);
+			}
+			p = strchr(p, '\n');
+		} else
+			break;
+	}
+	/* close file descriptors not used */
+	for (i = 0; i < nmap; ++i)
+		if (map[i].new >= 0 && (map[i].new >= fd_num ||
+			fd_list[map[i].new].ref == 0))
+			chfs_close(map[i].new);
+	free(map);
+	free(buf);
+	close(rfd);
 }
 
 static void
@@ -1177,12 +1605,105 @@ hook_statx(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 	return (next_sys_call(a1, a2, a3, a4, a5, a6, a7));
 }
 
+/*
+ * The child of clone with CLONE_VM but without CLONE_THREAD, such as
+ * posix_spawn, shares the memory of the parent until exec, and should not
+ * change the state of the parent nor call libchfs.  It does not share the
+ * file descriptor table.  System calls are sent to the kernel except the
+ * following.  A file descriptor of CHFS duplicated or changed by the child
+ * is replaced by /dev/null with O_PATH, which fails by EBADF.  At exec, file
+ * descriptors of CHFS not changed by the child are also replaced unless
+ * FD_CLOEXEC is set.  They are not inherited by the new program, but the
+ * numbers are not reused there.
+ */
+
+/* a file descriptor of CHFS not changed by the child */
+static int
+spawn_is_chfs_fd(int fd)
+{
+	int flags;
+
+	if (fd < 0 || fd >= fd_num || fd_list[fd].fd == -1)
+		return (0);
+	flags = fcntl(fd, F_GETFD);
+	return (flags != -1 && (flags & FD_CLOEXEC) && is_dev_null(fd, 0));
+}
+
+/* replaces newfd, or a new file descriptor >= min if newfd < 0 */
+static int
+spawn_placeholder(int newfd, int min, int cloexec)
+{
+	int fd = open("/dev/null", O_PATH|O_CLOEXEC), ret;
+
+	if (fd == -1)
+		return (-errno);
+	if (newfd >= 0)
+		ret = dup3(fd, newfd, cloexec ? O_CLOEXEC : 0);
+	else
+		ret = fcntl(fd, cloexec ? F_DUPFD_CLOEXEC : F_DUPFD, min);
+	if (ret == -1)
+		ret = -errno;
+	close(fd);
+	return (ret);
+}
+
+static long
+hook_spawn_child(long a1, long a2, long a3, long a4, long a5, long a6,
+	long a7)
+{
+	int i;
+
+	switch (a1) {
+	case SYS_dup:
+		if (spawn_is_chfs_fd(a2))
+			return (spawn_placeholder(-1, 0, 0));
+		break;
+	case SYS_dup2:
+	case SYS_dup3:
+		if (a2 != a3 && spawn_is_chfs_fd(a2))
+			return (spawn_placeholder(a3, 0,
+				a1 == SYS_dup3 && (a4 & O_CLOEXEC)));
+		break;
+	case SYS_fcntl:
+		if (!spawn_is_chfs_fd(a2))
+			break;
+		switch (a3) {
+		case F_DUPFD:
+		case F_DUPFD_CLOEXEC:
+			return (spawn_placeholder(-1, a4,
+				a3 == F_DUPFD_CLOEXEC));
+		case F_GETFD:
+			return (fd_list[a2].cloexec ? FD_CLOEXEC : 0);
+		case F_SETFD:
+			return (spawn_placeholder(a2, 0, a4 & FD_CLOEXEC) < 0 ?
+				-EBADF : 0);
+		}
+		break;
+	case SYS_ioctl:
+		if ((a3 == FIOCLEX || a3 == FIONCLEX) && spawn_is_chfs_fd(a2))
+			return (spawn_placeholder(a2, 0, a3 == FIOCLEX) < 0 ?
+				-EBADF : 0);
+		break;
+	case SYS_execve:
+	case SYS_execveat:
+		for (i = 0; i < fd_num; ++i)
+			if (!fd_list[i].cloexec && spawn_is_chfs_fd(i))
+				spawn_placeholder(i, 0, 0);
+		break;
+	}
+	return (next_sys_call(a1, a2, a3, a4, a5, a6, a7));
+}
+
 static long
 hook_function(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 {
 	_DEBUG(printf("hook[%d]: %s(%ld, %ld, %ld, %ld, %ld, %ld)\n",
 		getpid(), syscall_string(a1), a2, a3, a4, a5, a6, a7));
 	_DEBUG(fflush(stdout));
+
+	if (__atomic_load_n(&spawn_active, __ATOMIC_SEQ_CST) > 0 &&
+		getpid() != chfs_pid)
+		return (hook_spawn_child(a1, a2, a3, a4, a5, a6, a7));
 
 	switch (a1) {
 	case SYS_read:
@@ -1201,10 +1722,8 @@ hook_function(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 		return (hook_lstat(a1, a2, a3, a4, a5, a6, a7));
 	case SYS_lseek:
 		return (hook_lseek(a1, a2, a3, a4, a5, a6, a7));
-#if 0
 	case SYS_ioctl:
-		return (hook_notsupp_fd(a1, a2, a3, a4, a5, a6, a7));
-#endif
+		return (hook_ioctl(a1, a2, a3, a4, a5, a6, a7));
 	case SYS_pread64:
 		return (hook_pread64(a1, a2, a3, a4, a5, a6, a7));
 	case SYS_pwrite64:
@@ -1231,6 +1750,15 @@ hook_function(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 	case SYS_vfork:
 	case SYS_clone3:
 		return (hook_clone(a1, a2, a3, a4, a5, a6, a7));
+	case SYS_execve:
+	case SYS_execveat:
+		return (hook_exec(a1, a2, a3, a4, a5, a6, a7));
+	case SYS_exit_group:
+		return (hook_exit(a1, a2, a3, a4, a5, a6, a7));
+#ifdef SYS_close_range
+	case SYS_close_range:
+		return (hook_close_range(a1, a2, a3, a4, a5, a6, a7));
+#endif
 	case SYS_fcntl:
 		return (hook_fcntl(a1, a2, a3, a4, a5, a6, a7));
 	case SYS_flock:
@@ -1349,9 +1877,17 @@ int
 __hook_init(long placeholder __attribute__((unused)),
 	void *sys_call_hook_ptr)
 {
+	char *buf;
+	int rfd;
+
 	hook_init();
+	buf = exec_import_read(&rfd);
 	chfs_init(NULL);
 	atfork_register();
+	chfs_pid = getpid();
+	shared_fd = chfs_exec_shared_fd();
+	if (buf != NULL)
+		exec_import(buf, rfd);
 	real_next_sys_call = *((syscall_fn_t *) sys_call_hook_ptr);
 	*((syscall_fn_t *) sys_call_hook_ptr) = hook_function;
 	return (0);
