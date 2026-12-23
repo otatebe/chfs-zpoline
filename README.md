@@ -44,13 +44,13 @@ LD_PRELOAD=$PREFIX/lib/libzpoline.so program ...
 - The file position of a file in CHFS is shared by the parent and the child after fork, as other file systems.
 - vfork is executed as fork, which is allowed by POSIX.1-2001.  The parent is not suspended until the child calls exec or exits, and changes of the memory by the child are not seen by the parent.
 - File descriptors of regular files in CHFS without `FD_CLOEXEC` are inherited by exec, e.g., `/bin/echo hello > file`, when the new program is also executed with CHFS-zpoline.  They are passed by a memfd and the environment variable `CHFS_EXEC_FD`.  A program without CHFS-zpoline fails to access them by `EBADF`, and inherits the memfds as file descriptors.
+- `posix_spawn` of glibc, which is also used by `system()` and Python `subprocess` with `close_fds=False`, is executed as fork with `CLONE_VFORK` when a file descriptor of CHFS is open, so that the file descriptors of CHFS are inherited, and the file actions access CHFS.  The parent is suspended until the child calls exec or exits as before, but it takes time to copy the page table as fork, e.g., 25 ms for a process of 2 GiB.
 
 ### Limitations
 
 - The child of fork by a thread other than the one that initialized CHFS cannot access CHFS.  It can call exec.
-- The child of `posix_spawn` does not pass file descriptors of CHFS to the new program, e.g., Python `subprocess` with `close_fds=False`.  They fail by `EBADF`.
 - Directories in CHFS, including the working directory, are not inherited by exec.  Their file descriptors fail by `EBADF`.
-- The child of `posix_spawn` opens a file, e.g., by `posix_spawn_file_actions_addopen()`, and changes the working directory in the local file system, not in CHFS.
+- When no file descriptor of CHFS is open, the child of `posix_spawn` opens a file, e.g., by `posix_spawn_file_actions_addopen()`, and changes the working directory in the local file system, not in CHFS.
 - After clone with `CLONE_VM` but without `CLONE_VFORK` and `CLONE_THREAD`, which is not used by glibc, the process ID is checked at every system call, and writes to file descriptors of CHFS by the child go to `/dev/null`.
 - `_exit`, exit, exec or fork in a signal handler interrupting access to CHFS of the same thread deadlocks.
 - When a process is killed by a signal, the slot of the shared file position is not released.  When slots run out, the file position is not shared after fork.

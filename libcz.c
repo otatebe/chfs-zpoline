@@ -16,6 +16,8 @@
 #include <errno.h>
 #include <dlfcn.h>
 #include <signal.h>
+#include <pthread.h>
+#include <sys/wait.h>
 #include <chfs.h>
 
 const char *syscall_string(int);
@@ -1142,6 +1144,83 @@ static pid_t chfs_pid;
 static int spawn_active = 0;
 
 /*
+ * posix_spawn of a process using CHFS is executed as fork with CLONE_VFORK,
+ * see hook_clone().  The child does not return through hook_clone().
+ * spawn_fork_pending is set by the parent during the clone, and the child
+ * initializes CHFS at the first system call.  spawn_err_fd is the pipe for
+ * the child to report the error to the parent.  spawn_mutex serializes them
+ * since they are global.
+ */
+static int spawn_fork_pending, spawn_child;
+static int spawn_err_fd = -1;
+static pthread_mutex_t spawn_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* errno of the libc of the application, see hook_exit() */
+static int *(*app_errno_location)(void);
+
+#ifndef CLONE_CLEAR_SIGHAND
+#define CLONE_CLEAR_SIGHAND	0x100000000ULL
+#endif
+#ifndef CLONE_INTO_CGROUP
+#define CLONE_INTO_CGROUP	0x200000000ULL
+#endif
+/* exit status of the child of posix_spawn of glibc when it fails */
+#define SPAWN_ERROR	127
+
+/*
+ * clone by posix_spawn of glibc, with a new stack.  It is clone3, or clone
+ * when clone3 is not available.
+ */
+static int
+is_glibc_spawn(long a1, long a2, long a3)
+{
+	uint64_t *ca = (uint64_t *)a2;	/* struct clone_args */
+
+	if (a1 == SYS_clone3)
+		return ((ca[0] & ~CLONE_INTO_CGROUP) ==
+			(CLONE_VM | CLONE_VFORK | CLONE_CLEAR_SIGHAND) &&
+			ca[4] /* exit_signal */ == SIGCHLD &&
+			ca[5] /* stack */ != 0);
+	return (a1 == SYS_clone &&
+		(uint64_t)a2 == (CLONE_VM | CLONE_VFORK | SIGCHLD) && a3 != 0);
+}
+
+static int
+chfs_fd_in_use(void)
+{
+	int fd;
+
+	for (fd = 0; fd < fd_num; ++fd)
+		if (fd_list[fd].fd != -1)
+			return (1);
+	return (0);
+}
+
+/* the child of fork has no other thread */
+static void
+spawn_reset_child(void)
+{
+	chfs_pid = getpid();
+	spawn_active = 0;
+	spawn_fork_pending = 0;
+	spawn_child = 0;
+	spawn_err_fd = -1;
+	pthread_mutex_init(&spawn_mutex, NULL);
+}
+
+/* called at the first system call of the child of posix_spawn as fork */
+static void
+spawn_fork_child_init(void)
+{
+	int err_fd = spawn_err_fd;
+
+	spawn_reset_child();
+	spawn_child = 1;
+	spawn_err_fd = err_fd;
+	/* margo is initialized at the first RPC */
+	chfs_fork_child();
+}
+
+/*
  * The child of fork of glibc in a multithreaded process cannot call
  * chfs_init_margo() in hook_clone().  fork() of glibc takes the malloc locks
  * of the application before the clone system call, and releases them in the
@@ -1181,12 +1260,14 @@ atfork_register(void)
 		void *))dlsym(h, "__register_atfork");
 	if (reg != NULL && reg(NULL, NULL, atfork_child, NULL) == 0)
 		atfork_registered = 1;
+	app_errno_location = (int *(*)(void))dlsym(h, "__errno_location");
 }
 
 static long
 hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 {
-	int new_process, vm_child, glibc_fork;
+	int new_process, vm_child, glibc_fork, spawn_fork = 0, err;
+	int errp[2] = { -1, -1 };
 	uint64_t flags = 0;
 	/* not clone_pid, which may be changed by clone in other threads */
 	long pid;
@@ -1217,6 +1298,31 @@ hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 	 * and the process ID is always checked after that.
 	 */
 	vm_child = !new_process && !(flags & CLONE_THREAD);
+	/*
+	 * The child of posix_spawn shares the memory with the parent, and
+	 * cannot access CHFS without changing the state of the parent.  When
+	 * a file descriptor of CHFS is open, posix_spawn is executed as fork
+	 * with CLONE_VFORK, so that file descriptors of CHFS are inherited by
+	 * exec, and file actions access CHFS.  The parent is still suspended
+	 * until the child calls exec or exits.  The child returns to the
+	 * caller directly as with CLONE_VM, since zpoline has pushed the
+	 * return address to the new stack.
+	 */
+	if (vm_child && is_glibc_spawn(a1, a2, a3) && chfs_fd_in_use()) {
+		if (a1 == SYS_clone)
+			a2 &= ~CLONE_VM;
+		else
+			*(uint64_t *)a2 &= ~CLONE_VM;
+		flags &= ~CLONE_VM;
+		vm_child = 0;
+		new_process = 1;
+		spawn_fork = 1;
+		pthread_mutex_lock(&spawn_mutex);
+		if (pipe2(errp, O_CLOEXEC) == -1)
+			errp[0] = errp[1] = -1;
+		spawn_err_fd = errp[1];
+		__atomic_store_n(&spawn_fork_pending, 1, __ATOMIC_SEQ_CST);
+	}
 	if (new_process)
 		chfs_fork_prepare();
 	else if (vm_child)
@@ -1227,10 +1333,18 @@ hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 
 	clone_pid = pid;
 	++clone_called;
+	if (spawn_fork) {
+		/* the child of spawn_fork does not return here */
+		__atomic_store_n(&spawn_fork_pending, 0, __ATOMIC_SEQ_CST);
+		/* restore the flags, which glibc may use again by fallback */
+		if (a1 == SYS_clone3)
+			*(uint64_t *)a2 |= CLONE_VM;
+		spawn_err_fd = -1;
+		if (errp[1] >= 0)
+			close(errp[1]);
+	}
 	if (pid == 0) {
-		chfs_pid = getpid();
-		/* the child of fork has no other thread */
-		spawn_active = 0;
+		spawn_reset_child();
 		/* before chfs_init_margo(), which may use the fd table */
 		chfs_fork_child();
 		if (glibc_fork && atfork_registered)
@@ -1242,6 +1356,24 @@ hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 			chfs_fork_cancel();
 		else
 			chfs_fork_parent();
+	}
+	if (spawn_fork) {
+		/*
+		 * the child exits without exec when exec or a file action
+		 * fails.  posix_spawn of glibc returns the error, which the
+		 * child reports by the pipe, see hook_exit().  Otherwise, the
+		 * pipe is closed by exec.  The child has exited or called exec
+		 * since the parent is suspended until then.
+		 */
+		if (pid > 0 && errp[0] >= 0 &&
+			fcntl(errp[0], F_SETFL, O_NONBLOCK) == 0 &&
+			read(errp[0], &err, sizeof(err)) == sizeof(err)) {
+			waitpid(pid, NULL, 0);
+			pid = -err;
+		}
+		if (errp[0] >= 0)
+			close(errp[0]);
+		pthread_mutex_unlock(&spawn_mutex);
 	}
 	return (pid);
 }
@@ -1256,6 +1388,18 @@ hook_exit(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 	 */
 	if (getpid() == chfs_pid)
 		chfs_exec_prepare();
+	/*
+	 * the child of posix_spawn as fork exits by SPAWN_ERROR without exec
+	 * when it fails.  errno is reported to the parent.
+	 */
+	if (spawn_child && spawn_err_fd >= 0 && (int)a2 == SPAWN_ERROR) {
+		int err = app_errno_location ? *app_errno_location() : 0;
+
+		if (err <= 0)
+			err = ECHILD;
+		if (write(spawn_err_fd, &err, sizeof(err)) == -1)
+			;
+	}
 	return (next_sys_call(a1, a2, a3, a4, a5, a6, a7));
 }
 
@@ -1607,14 +1751,15 @@ hook_statx(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 
 /*
  * The child of clone with CLONE_VM but without CLONE_THREAD, such as
- * posix_spawn, shares the memory of the parent until exec, and should not
- * change the state of the parent nor call libchfs.  It does not share the
- * file descriptor table.  System calls are sent to the kernel except the
- * following.  A file descriptor of CHFS duplicated or changed by the child
- * is replaced by /dev/null with O_PATH, which fails by EBADF.  At exec, file
- * descriptors of CHFS not changed by the child are also replaced unless
- * FD_CLOEXEC is set.  They are not inherited by the new program, but the
- * numbers are not reused there.
+ * posix_spawn when no file descriptor of CHFS is open (otherwise it is
+ * executed as fork, see hook_clone()), shares the memory of the parent
+ * until exec, and should not change the state of the parent nor call
+ * libchfs.  It does not share the file descriptor table.  System calls are
+ * sent to the kernel except the following.  A file descriptor of CHFS
+ * duplicated or changed by the child is replaced by /dev/null with O_PATH,
+ * which fails by EBADF.  At exec, file descriptors of CHFS not changed by
+ * the child are also replaced unless FD_CLOEXEC is set.  They are not
+ * inherited by the new program, but the numbers are not reused there.
  */
 
 /* a file descriptor of CHFS not changed by the child */
@@ -1700,6 +1845,11 @@ hook_function(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 	_DEBUG(printf("hook[%d]: %s(%ld, %ld, %ld, %ld, %ld, %ld)\n",
 		getpid(), syscall_string(a1), a2, a3, a4, a5, a6, a7));
 	_DEBUG(fflush(stdout));
+
+	/* the first system call of the child of posix_spawn as fork */
+	if (__atomic_load_n(&spawn_fork_pending, __ATOMIC_SEQ_CST) &&
+		getpid() != chfs_pid)
+		spawn_fork_child_init();
 
 	if (__atomic_load_n(&spawn_active, __ATOMIC_SEQ_CST) > 0 &&
 		getpid() != chfs_pid)
