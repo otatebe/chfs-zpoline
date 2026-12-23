@@ -1168,12 +1168,16 @@ static int *(*app_errno_location)(void);
 #ifndef CLONE_INTO_CGROUP
 #define CLONE_INTO_CGROUP	0x200000000ULL
 #endif
+#ifndef CLONE_PIDFD
+#define CLONE_PIDFD		0x00001000
+#endif
 /* exit status of the child of posix_spawn of glibc when it fails */
 #define SPAWN_ERROR	127
 
 /*
  * clone by posix_spawn of glibc, with a new stack.  It is clone3, or clone
- * when clone3 is not available.
+ * when clone3 is not available.  CLONE_PIDFD is set by pidfd_spawn, and
+ * CLONE_INTO_CGROUP by posix_spawnattr_setcgroup_np(), which use clone3.
  */
 static int
 is_glibc_spawn(long a1, long a2, long a3)
@@ -1181,7 +1185,7 @@ is_glibc_spawn(long a1, long a2, long a3)
 	uint64_t *ca = (uint64_t *)a2;	/* struct clone_args */
 
 	if (a1 == SYS_clone3)
-		return ((ca[0] & ~CLONE_INTO_CGROUP) ==
+		return ((ca[0] & ~(CLONE_PIDFD | CLONE_INTO_CGROUP)) ==
 			(CLONE_VM | CLONE_VFORK | CLONE_CLEAR_SIGHAND) &&
 			ca[4] /* exit_signal */ == SIGCHLD &&
 			ca[5] /* stack */ != 0);
@@ -1334,12 +1338,15 @@ hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 	 * caller directly as with CLONE_VM, since zpoline has pushed the
 	 * return address to the new stack.
 	 */
-	if (vm_child && is_glibc_spawn(a1, a2, a3) && chfs_fd_in_use() &&
-		pthread_mutex_lock(&spawn_mutex) == 0) {
-		if (spawn_err_init() == -1) {
+	if (vm_child && is_glibc_spawn(a1, a2, a3) && chfs_fd_in_use()) {
+		pthread_mutex_lock(&spawn_mutex);
+		/* otherwise, executed as before */
+		if (spawn_err_init() == 0)
+			spawn_fork = 1;
+		else
 			pthread_mutex_unlock(&spawn_mutex);
-			goto clone;
-		}
+	}
+	if (spawn_fork) {
 		*spawn_err = 0;
 		spawn_fork_thread = pthread_self();
 		if (a1 == SYS_clone)
@@ -1349,10 +1356,8 @@ hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 		flags &= ~CLONE_VM;
 		vm_child = 0;
 		new_process = 1;
-		spawn_fork = 1;
 		__atomic_store_n(&spawn_fork_pending, 1, __ATOMIC_SEQ_CST);
 	}
-clone:
 	if (new_process)
 		chfs_fork_prepare();
 	else if (vm_child)
@@ -1394,6 +1399,10 @@ clone:
 		 */
 		if (pid > 0 && *spawn_err > 0) {
 			waitpid(pid, NULL, 0);
+			/* glibc does not close the pidfd when clone fails */
+			if (a1 == SYS_clone3 &&
+				(*(uint64_t *)a2 & CLONE_PIDFD))
+				close(*(int *)((uint64_t *)a2)[1] /* pidfd */);
 			pid = -*spawn_err;
 		}
 		pthread_mutex_unlock(&spawn_mutex);
