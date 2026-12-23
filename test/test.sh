@@ -14,6 +14,7 @@
 #		posix_spawnattr_setcgroup_np()
 # CC		C compiler, default cc
 # PYTHON	Python 3, default python3
+# TIMEOUT	timeout of each test program in seconds, default 600
 
 set -u
 
@@ -21,6 +22,7 @@ set -u
 LIBZPOLINE=${LIBZPOLINE:-$(dirname $LIBZPHOOK)/libzpoline.so}
 CC=${CC:-cc}
 PYTHON=${PYTHON:-python3}
+TIMEOUT=${TIMEOUT:-600}
 if [ $# -gt 0 ]; then
 	D=$1
 else
@@ -29,8 +31,8 @@ else
 fi
 SRC=$(cd $(dirname $0) && pwd)
 P="env LD_PRELOAD=$LIBZPOLINE"
-T=$(mktemp -d)
-trap '$P rm -rf $D; rm -rf $T' 0
+T=$(mktemp -d) || exit 1
+trap 'rm -rf $T' 0
 trap 'exit 1' 1 2 15
 NG=0
 SKIP=0
@@ -48,12 +50,14 @@ content() {
 	$P cat "$1" | tr '\n' ' ' | sed 's/ $//'
 }
 
-# a test program, which prints "done" at the end
+# a test program, which prints "done" at the end.  A hang is a failure.
+TO=
+command -v timeout > /dev/null && TO="timeout $TIMEOUT"
 run() {
-	"$@" > $T/out 2> $T/err
+	$TO "$@" > $T/out 2> $T/err
 	cat $T/out
 	if ! grep -q '^done' $T/out; then
-		echo "$*: NG: aborted"
+		echo "$*: NG: aborted or timed out"
 		cat $T/err
 		NG=$((NG + 1))
 	else
@@ -62,7 +66,9 @@ run() {
 	SKIP=$((SKIP + $(grep -c ': skipped' $T/out)))
 }
 
+# a new directory, not to remove an existing one
 $P mkdir $D || exit 1
+trap '$P rm -rf $D; rm -rf $T' 0
 
 echo "== shell"
 if [ -x /bin/bash ]; then

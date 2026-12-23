@@ -19,7 +19,6 @@
 #include <spawn.h>
 #include <stddef.h>
 #include <pthread.h>
-#include <libgen.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/time.h>
@@ -451,7 +450,8 @@ t_pidfd_spawn(const char *cgroup)
 	posix_spawnattr_t attr;
 	char *echo_p[] = { "echo", "pidfd", NULL };
 	char *cat[] = { "cat", "/proc/self/cgroup", NULL };
-	char expected[PATH_MAX], *c;
+	char expected[2 * PATH_MAX + 8], got[PATH_MAX] = "", *c;
+	size_t len, plen;
 	int fd = create("pidfd"), r, st, n, i, cfd;
 
 	posix_spawn_file_actions_init(&fa);
@@ -477,9 +477,6 @@ t_pidfd_spawn(const char *cgroup)
 	posix_spawnattr_init(&attr);
 	posix_spawnattr_setcgroup_np(&attr, cfd);
 	posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETCGROUP);
-	strncpy(expected, cgroup, sizeof(expected) - 1);
-	c = basename(expected);
-
 	fd = create("cgroup");
 	posix_spawn_file_actions_init(&fa);
 	posix_spawn_file_actions_adddup2(&fa, fd, 1);
@@ -488,7 +485,22 @@ t_pidfd_spawn(const char *cgroup)
 	r = pidfd_spawn_wait("/bin/cat", &fa, &attr, cat, &st);
 	check_int("pidfd_spawn with cgroup status", 0, r == 0 ? st : r);
 	close(fd);
-	snprintf(expected, sizeof(expected), "0::/%s 0::/%s", c, c);
+	/*
+	 * "0::PATH 0::PATH" by posix_spawn and pidfd_spawn, where PATH is
+	 * relative to the root of the cgroup namespace, and cgroup ends with
+	 * it.  The expected one is made of the end of cgroup.
+	 */
+	strncpy(got, content("cgroup"), sizeof(got) - 1);
+	if ((c = strchr(got, ' ')) != NULL)
+		*c = '\0';
+	len = strlen(cgroup);
+	while (len > 1 && cgroup[len - 1] == '/')
+		--len;
+	plen = strlen(got) > 3 ? strlen(got) - 3 : 0;
+	if (plen > len || strncmp(got, "0::/", 4) != 0)
+		plen = len;
+	snprintf(expected, sizeof(expected), "0::%.*s 0::%.*s",
+		(int)plen, cgroup + len - plen, (int)plen, cgroup + len - plen);
 	check_str("posix_spawn and pidfd_spawn with cgroup", expected,
 		content("cgroup"));
 	posix_spawn_file_actions_destroy(&fa);

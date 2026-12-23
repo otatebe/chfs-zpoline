@@ -42,6 +42,18 @@ def check(name, expected, f):
     sys.stdout.flush()
 
 
+def fork(f):
+    """fork, and the child calls f(), which never returns to the caller"""
+    pid = os.fork()
+    if pid == 0:
+        r = 1
+        try:
+            r = f() or 0
+        finally:
+            os._exit(r)
+    return pid
+
+
 def churn_while(f):
     """another thread opens, writes and closes files meanwhile"""
     stop = False
@@ -65,10 +77,7 @@ def churn_while(f):
 def fork_shared():
     fd = create("fork")
     os.write(fd, b"parent1\n")
-    pid = os.fork()
-    if pid == 0:
-        os.write(fd, b"child\n")
-        os._exit(0)
+    pid = fork(lambda: os.write(fd, b"child\n") and 0)
     os.waitpid(pid, 0)
     os.write(fd, b"parent2\n")
     os.close(fd)
@@ -76,26 +85,23 @@ def fork_shared():
 
 
 def fork_exec_buffered():
-    pid = os.fork()
-    if pid == 0:
+    def child():
         fd = create("buffered")
         os.write(fd, b"buffered")
         os.execv("/bin/true", ["true"])
-    os.waitpid(pid, 0)
+    os.waitpid(fork(child), 0)
     return content("buffered")
 
 
 def fork_failed_exec():
     fd = create("failed-exec")
-    pid = os.fork()
-    if pid == 0:
+    def child():
         try:
             os.execv("/nonexistent", ["x"])
         except OSError:
             pass
         os.write(fd, b"c")
-        os._exit(0)
-    os.waitpid(pid, 0)
+    os.waitpid(fork(child), 0)
     os.write(fd, b"p")
     os.close(fd)
     return content("failed-exec")
@@ -105,11 +111,7 @@ def fork_100():
     def f():
         fd = create("fork100")
         for i in range(100):
-            pid = os.fork()
-            if pid == 0:
-                os.write(fd, b"c")
-                os._exit(0)
-            os.waitpid(pid, 0)
+            os.waitpid(fork(lambda: os.write(fd, b"c") and 0), 0)
             os.write(fd, b"p")
         os.close(fd)
         return content("fork100") == "cp" * 100
@@ -176,13 +178,12 @@ def addopen():
 
 def fork_subprocess():
     fd = create("fork-subprocess")
-    pid = os.fork()
-    if pid == 0:
+    def child():
         r = subprocess.run(["/bin/echo", "grandchild"], stdout=fd,
                            close_fds=False).returncode
         os.write(fd, b"child\n")
-        os._exit(r)
-    st = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+        return r
+    st = os.waitstatus_to_exitcode(os.waitpid(fork(child), 0)[1])
     os.write(fd, b"parent\n")
     os.close(fd)
     return (st, content("fork-subprocess"))

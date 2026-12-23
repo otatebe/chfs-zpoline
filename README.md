@@ -45,7 +45,7 @@ LD_PRELOAD=$PREFIX/lib/libzpoline.so program ...
 sh test/test.sh [dir]
 ```
 
-It tests fork, exec and `posix_spawn` with CHFS servers running and the environment variables set as above.  dir is a directory to be created in CHFS, default `cz-test-PID` in the first directory of LIBZPDIRS or /chfs.  CZ_CGROUP specifies a writable directory of cgroup v2 to test `posix_spawnattr_setcgroup_np()`, which is skipped by default.  It takes a few minutes, since zpoline rewrites the code at each exec.
+It tests fork, exec and `posix_spawn` with CHFS servers running and the environment variables set as above.  It requires bash, a C compiler, Python 3.9 or later, and glibc 2.34 or later.  dir is a new directory to be created in CHFS, default `cz-test-PID` in the first directory of LIBZPDIRS or /chfs, which is removed at the end.  Files flushed to the backend of CHFS remain there.  CZ_CGROUP specifies a writable directory of cgroup v2 to test `posix_spawnattr_setcgroup_np()`, which is skipped by default.  See test/test.sh for other options.  It takes a few minutes, since zpoline rewrites the code at each exec.
 
 ## Fork and exec
 
