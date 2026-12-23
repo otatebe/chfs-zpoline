@@ -49,5 +49,8 @@ LD_PRELOAD=$PREFIX/lib/libzpoline.so program ...
 
 - The child of fork by a thread other than the one that initialized CHFS cannot access CHFS.  It can call exec.
 - The child of `posix_spawn` does not pass file descriptors of CHFS to the new program, e.g., Python `subprocess` with `close_fds=False`.  They fail by `EBADF`.
-- Directories in CHFS, including the working directory, are not inherited by exec.
+- Directories in CHFS, including the working directory, are not inherited by exec.  Their file descriptors fail by `EBADF`.
+- The child of `posix_spawn` opens a file, e.g., by `posix_spawn_file_actions_addopen()`, and changes the working directory in the local file system, not in CHFS.
+- After clone with `CLONE_VM` but without `CLONE_VFORK` and `CLONE_THREAD`, which is not used by glibc, the process ID is checked at every system call, and writes to file descriptors of CHFS by the child go to `/dev/null`.
+- `_exit`, exit, exec or fork in a signal handler interrupting access to CHFS of the same thread deadlocks.
 - When a process is killed by a signal, the slot of the shared file position is not released.  When slots run out, the file position is not shared after fork.

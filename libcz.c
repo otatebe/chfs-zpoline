@@ -1136,7 +1136,8 @@ hook_newfstatat(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 /* used only by __hook_cleanup(), which is disabled */
 static int clone_called = 0;
 static long clone_pid;
-static pid_t chfs_pid;	/* process that initializes CHFS */
+/* process that initializes CHFS, or the child of fork */
+static pid_t chfs_pid;
 /* number of children of clone with CLONE_VM that may be running, see below */
 static int spawn_active = 0;
 
@@ -1261,7 +1262,7 @@ hook_exit(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 /*
  * File descriptors of CHFS without FD_CLOEXEC are inherited by exec.  Their
  * state is written to a memfd, which is passed to the new program by the
- * environment variable EXEC_ENV.  The format is
+ * environment variable CHFS_EXEC_FD.  The format is
  *
  *	CHFS_EXEC <pid> <fd of the shared memory of file positions>
  *	F <fd of libchfs> <length>
@@ -1269,13 +1270,16 @@ hook_exit(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
  *	M <fd> <fd of libchfs>
  *
  * The emulating file descriptors are replaced by /dev/null with O_PATH,
- * which fails by EBADF when the new program is not hooked.
+ * which fails by EBADF when the new program is not hooked.  Those not
+ * exported, e.g., directories, are also replaced, so that the numbers are not
+ * reused by the new program.
  */
 #define EXEC_ENV	"CHFS_EXEC_FD"
 #define EXEC_MAGIC	"CHFS_EXEC"
 #define EXEC_MEMFD	"chfs_exec"
 #define DEV_NULL	makedev(1, 3)
 
+/* file descriptors of CHFS without FD_CLOEXEC, replaced at exec */
 static int *exec_fds, exec_nfds, exec_shared_fd;
 
 static int
@@ -1310,7 +1314,7 @@ is_memfd(int fd, const char *name)
 static int
 exec_export(void)
 {
-	int fd, fd2, i, n = 0, rfd, *t;
+	int fd, fd2, i, n = 0, nmap = 0, rfd, *t;
 	char *exported, *s;
 
 	exec_nfds = 0;
@@ -1324,6 +1328,7 @@ exec_export(void)
 		if (fd_list[fd].fd != -1 && !fd_list[fd].cloexec &&
 			is_dev_null(fd, 0))
 			exec_fds[n++] = fd;
+	exec_nfds = n;
 	if (n == 0)
 		return (-1);
 	if ((exported = calloc(fd_num, 1)) == NULL)
@@ -1355,10 +1360,10 @@ exec_export(void)
 		if (exported[fd2] != 1)
 			continue;
 		dprintf(rfd, "M %d %d\n", fd, fd2);
-		exec_fds[exec_nfds++] = fd;
+		++nmap;
 	}
 	free(exported);
-	if (exec_nfds == 0) {
+	if (nmap == 0) {
 		close(rfd);
 		return (-1);
 	}
@@ -1407,13 +1412,13 @@ hook_exec(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 		fcntl(rfd, F_SETFD, 0);
 		if (exec_shared_fd >= 0)
 			fcntl(exec_shared_fd, F_SETFD, 0);
-		for (i = 0; i < exec_nfds; ++i) {
-			fd = open("/dev/null", O_PATH|O_CLOEXEC);
-			if (fd == -1)
-				continue;
-			dup3(fd, exec_fds[i], 0);
-			close(fd);
-		}
+	}
+	for (i = 0; i < exec_nfds; ++i) {
+		fd = open("/dev/null", O_PATH|O_CLOEXEC);
+		if (fd == -1)
+			continue;
+		dup3(fd, exec_fds[i], 0);
+		close(fd);
 	}
 	if (envp != NULL) {
 		if (a1 == SYS_execveat)
@@ -1425,9 +1430,9 @@ hook_exec(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 
 	/* exec fails */
 	chfs_exec_cancel();
+	for (i = 0; i < exec_nfds; ++i)
+		alloc_fd(exec_fds[i]);
 	if (rfd >= 0) {
-		for (i = 0; i < exec_nfds; ++i)
-			alloc_fd(exec_fds[i]);
 		if (exec_shared_fd >= 0)
 			fcntl(exec_shared_fd, F_SETFD, FD_CLOEXEC);
 		close(rfd);
@@ -1461,9 +1466,17 @@ exec_import_read(int *rfdp)
 	}
 	buf[ss] = '\0';
 	if (sscanf(buf, EXEC_MAGIC " %d %d\n%n", &pid, &tfd, &n) != 2 ||
-		n == 0 || pid != getpid())
+		n == 0)
 		goto free_buf;
-	if (tfd >= 0 && is_memfd(tfd, "chfs_fd_shared"))
+	if (tfd >= 0 && !is_memfd(tfd, "chfs_fd_shared"))
+		tfd = -1;
+	if (pid != getpid()) {
+		/* passed through a program without the hook, which forked */
+		if (tfd >= 0)
+			close(tfd);
+		goto free_buf;
+	}
+	if (tfd >= 0)
 		chfs_exec_set_shared_fd(tfd);
 	*rfdp = rfd;
 	return (buf);
