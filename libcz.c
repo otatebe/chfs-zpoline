@@ -1147,12 +1147,17 @@ static int spawn_active = 0;
  * posix_spawn of a process using CHFS is executed as fork with CLONE_VFORK,
  * see hook_clone().  The child does not return through hook_clone().
  * spawn_fork_pending is set by the parent during the clone, and the child
- * initializes CHFS at the first system call.  spawn_err_fd is the pipe for
- * the child to report the error to the parent.  spawn_mutex serializes them
- * since they are global.
+ * initializes CHFS at the first system call.  spawn_fork_thread is the
+ * thread calling posix_spawn, which distinguishes the child from the child
+ * of clone with CLONE_VM by another thread meanwhile, since the child of
+ * clone runs with the thread pointer of the caller.  spawn_err is shared
+ * memory for the child to report the error to the parent, not a file
+ * descriptor, which may be changed by file actions.  spawn_mutex serializes
+ * them since they are global.
  */
 static int spawn_fork_pending, spawn_child;
-static int spawn_err_fd = -1;
+static pthread_t spawn_fork_thread;
+static int *spawn_err;
 static pthread_mutex_t spawn_mutex = PTHREAD_MUTEX_INITIALIZER;
 /* errno of the libc of the application, see hook_exit() */
 static int *(*app_errno_location)(void);
@@ -1195,7 +1200,26 @@ chfs_fd_in_use(void)
 	return (0);
 }
 
-/* the child of fork has no other thread */
+/* shared memory to report the error of the child, see hook_clone() */
+static int
+spawn_err_init(void)
+{
+	void *p;
+
+	if (spawn_err != NULL)
+		return (0);
+	p = mmap(NULL, sizeof(*spawn_err), PROT_READ | PROT_WRITE,
+		MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	if (p == MAP_FAILED)
+		return (-1);
+	spawn_err = p;
+	return (0);
+}
+
+/*
+ * the child of fork has no other thread.  spawn_err is shared with the
+ * parent, which is not used by the child.
+ */
 static void
 spawn_reset_child(void)
 {
@@ -1203,7 +1227,9 @@ spawn_reset_child(void)
 	spawn_active = 0;
 	spawn_fork_pending = 0;
 	spawn_child = 0;
-	spawn_err_fd = -1;
+	if (spawn_err != NULL)
+		munmap(spawn_err, sizeof(*spawn_err));
+	spawn_err = NULL;
 	pthread_mutex_init(&spawn_mutex, NULL);
 }
 
@@ -1211,11 +1237,12 @@ spawn_reset_child(void)
 static void
 spawn_fork_child_init(void)
 {
-	int err_fd = spawn_err_fd;
+	int *err = spawn_err;
 
+	spawn_err = NULL;
 	spawn_reset_child();
 	spawn_child = 1;
-	spawn_err_fd = err_fd;
+	spawn_err = err;
 	/* margo is initialized at the first RPC */
 	chfs_fork_child();
 }
@@ -1266,8 +1293,7 @@ atfork_register(void)
 static long
 hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 {
-	int new_process, vm_child, glibc_fork, spawn_fork = 0, err;
-	int errp[2] = { -1, -1 };
+	int new_process, vm_child, glibc_fork, spawn_fork = 0;
 	uint64_t flags = 0;
 	/* not clone_pid, which may be changed by clone in other threads */
 	long pid;
@@ -1308,7 +1334,14 @@ hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 	 * caller directly as with CLONE_VM, since zpoline has pushed the
 	 * return address to the new stack.
 	 */
-	if (vm_child && is_glibc_spawn(a1, a2, a3) && chfs_fd_in_use()) {
+	if (vm_child && is_glibc_spawn(a1, a2, a3) && chfs_fd_in_use() &&
+		pthread_mutex_lock(&spawn_mutex) == 0) {
+		if (spawn_err_init() == -1) {
+			pthread_mutex_unlock(&spawn_mutex);
+			goto clone;
+		}
+		*spawn_err = 0;
+		spawn_fork_thread = pthread_self();
 		if (a1 == SYS_clone)
 			a2 &= ~CLONE_VM;
 		else
@@ -1317,12 +1350,9 @@ hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 		vm_child = 0;
 		new_process = 1;
 		spawn_fork = 1;
-		pthread_mutex_lock(&spawn_mutex);
-		if (pipe2(errp, O_CLOEXEC) == -1)
-			errp[0] = errp[1] = -1;
-		spawn_err_fd = errp[1];
 		__atomic_store_n(&spawn_fork_pending, 1, __ATOMIC_SEQ_CST);
 	}
+clone:
 	if (new_process)
 		chfs_fork_prepare();
 	else if (vm_child)
@@ -1339,9 +1369,6 @@ hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 		/* restore the flags, which glibc may use again by fallback */
 		if (a1 == SYS_clone3)
 			*(uint64_t *)a2 |= CLONE_VM;
-		spawn_err_fd = -1;
-		if (errp[1] >= 0)
-			close(errp[1]);
 	}
 	if (pid == 0) {
 		spawn_reset_child();
@@ -1361,18 +1388,14 @@ hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 		/*
 		 * the child exits without exec when exec or a file action
 		 * fails.  posix_spawn of glibc returns the error, which the
-		 * child reports by the pipe, see hook_exit().  Otherwise, the
-		 * pipe is closed by exec.  The child has exited or called exec
-		 * since the parent is suspended until then.
+		 * child reports by spawn_err, see hook_exit().  The child has
+		 * exited or called exec since the parent is suspended until
+		 * then.
 		 */
-		if (pid > 0 && errp[0] >= 0 &&
-			fcntl(errp[0], F_SETFL, O_NONBLOCK) == 0 &&
-			read(errp[0], &err, sizeof(err)) == sizeof(err)) {
+		if (pid > 0 && *spawn_err > 0) {
 			waitpid(pid, NULL, 0);
-			pid = -err;
+			pid = -*spawn_err;
 		}
-		if (errp[0] >= 0)
-			close(errp[0]);
 		pthread_mutex_unlock(&spawn_mutex);
 	}
 	return (pid);
@@ -1392,13 +1415,10 @@ hook_exit(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 	 * the child of posix_spawn as fork exits by SPAWN_ERROR without exec
 	 * when it fails.  errno is reported to the parent.
 	 */
-	if (spawn_child && spawn_err_fd >= 0 && (int)a2 == SPAWN_ERROR) {
+	if (spawn_child && spawn_err != NULL && (int)a2 == SPAWN_ERROR) {
 		int err = app_errno_location ? *app_errno_location() : 0;
 
-		if (err <= 0)
-			err = ECHILD;
-		if (write(spawn_err_fd, &err, sizeof(err)) == -1)
-			;
+		*spawn_err = err > 0 ? err : ECHILD;
 	}
 	return (next_sys_call(a1, a2, a3, a4, a5, a6, a7));
 }
@@ -1848,6 +1868,7 @@ hook_function(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 
 	/* the first system call of the child of posix_spawn as fork */
 	if (__atomic_load_n(&spawn_fork_pending, __ATOMIC_SEQ_CST) &&
+		pthread_equal(pthread_self(), spawn_fork_thread) &&
 		getpid() != chfs_pid)
 		spawn_fork_child_init();
 
