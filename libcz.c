@@ -1404,7 +1404,10 @@ hook_exec(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 	long ret;
 
 	rfd = exec_export();
-	/* write back, and release the slots, which the new program attaches */
+	/*
+	 * write back, and release the slots, which the new program attaches.
+	 * libchfs is locked until chfs_exec_cancel(), and is not called below.
+	 */
 	chfs_exec_prepare();
 	exec_envp((char **)(a1 == SYS_execveat ? a5 : a4), rfd, &envp);
 	if (rfd >= 0) {
