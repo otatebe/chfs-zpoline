@@ -285,6 +285,29 @@ def root_fd():
     return (r.returncode, r.stdout)
 
 
+MANY_FDS = """
+import os, sys, threading
+def f(t):
+    fds = [os.open("%s/many-%d-%d" % (sys.argv[1], t, k),
+                   os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+           for k in range(60)]
+    for fd in fds:
+        os.write(fd, b"x")
+        os.close(fd)
+ts = [threading.Thread(target=f, args=(t,)) for t in range(8)]
+for t in ts:
+    t.start()
+for t in ts:
+    t.join()
+"""
+
+
+def threads_many_fds():
+    """threads open many files at first in a new process, see #8"""
+    return [subprocess.run([sys.executable, "-c", MANY_FDS, D]).returncode
+            for i in range(10)]
+
+
 def spawn_results():
     """results of posix_spawn compared with those without CHFS-zpoline"""
     tmp = "/tmp/cz-test-%d" % os.getpid()
@@ -372,6 +395,8 @@ check("100 subprocess with another thread", True, subprocess_100)
 check("os.system with stdout in CHFS", (0, "a b c"), os_system)
 check("nested subprocess", (0, "p1 c1 g c2 p2"), nested)
 check("stdin in CHFS", (b"l1\n", b"l2\n", b"l3\n"), stdin_shared)
+check("8 threads open 60 files each in a new process, 10 times", [0] * 10,
+      threads_many_fds)
 check("chdir to CHFS, getcwd and exec",
       (D, b"cwd\n", b"cwd\n", (D + "\n").encode()), chdir_chfs)
 check("directory fd inherited by exec",
