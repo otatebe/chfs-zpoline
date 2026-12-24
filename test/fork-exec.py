@@ -273,6 +273,18 @@ def dir_fd():
     return (r.returncode, r.stdout)
 
 
+def root_fd():
+    """a file descriptor of the root directory of CHFS without LIBZPDIRS"""
+    fd = os.open("/chfs", os.O_RDONLY | os.O_DIRECTORY)
+    os.set_inheritable(fd, True)
+    child = ("import os; os.fchdir(%d); print(os.getcwd(), %r in os.listdir())"
+             % (fd, D.split("/")[2]))
+    r = subprocess.run([sys.executable, "-c", child], close_fds=False,
+                       capture_output=True, text=True)
+    os.close(fd)
+    return (r.returncode, r.stdout)
+
+
 def spawn_results():
     """results of posix_spawn compared with those without CHFS-zpoline"""
     tmp = "/tmp/cz-test-%d" % os.getpid()
@@ -364,6 +376,10 @@ check("chdir to CHFS, getcwd and exec",
       (D, b"cwd\n", b"cwd\n", (D + "\n").encode()), chdir_chfs)
 check("directory fd inherited by exec",
       (0, "['f'] f\n%s f\n" % path("dirfd")), dir_fd)
+if D.startswith("/chfs/"):
+    check("root directory fd inherited by exec", (0, "/chfs True\n"), root_fd)
+else:
+    print("root directory fd with LIBZPDIRS: skipped")
 check("posix_spawn errors and attributes as without CHFS-zpoline", True,
       spawn_compare)
 print("done: %d NG" % ng)

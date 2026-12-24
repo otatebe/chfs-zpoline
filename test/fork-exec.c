@@ -230,6 +230,101 @@ t_fork_child(void)
 	}
 }
 
+/* the child of fork flushes stdio by exit() after the destructors */
+static void
+t_fork_exit_stdio(void)
+{
+	FILE *f = fopen(path("stdio"), "w");
+	int st;
+	pid_t pid;
+
+	if (f == NULL) {
+		check_str("fork, and exit with stdio buffered", "fopen", "");
+		return;
+	}
+	fprintf(f, "parent\n");
+	fflush(f);
+	pid = fork();
+	if (pid == 0) {
+		fprintf(f, "child\n");
+		exit(0);
+	}
+	waitpid(pid, &st, 0);
+	fclose(f);
+	check_int("fork, and exit with stdio buffered, status", 0, st);
+	check_str("fork, and exit with stdio buffered", "parent child",
+		content("stdio"));
+}
+
+/* the grandchild of fork closes all fds, and accesses CHFS by a thread */
+static void
+t_fork_twice(void)
+{
+	struct rlimit rl = { 0, 0 };
+	struct stat sb;
+	pthread_t t;
+	void *r = NULL;
+	int fd, st;
+	pid_t pid, pid2;
+
+	pid = fork();
+	if (pid == 0) {
+		setrlimit(RLIMIT_CORE, &rl);
+		pid2 = fork();
+		if (pid2 == 0) {
+			for (fd = 3; fd < 1024; ++fd)
+				close(fd);
+			if (pthread_create(&t, NULL, stat_thread, path("fork")))
+				_exit(2);
+			pthread_join(t, &r);
+			_exit(r == NULL && stat(path("fork"), &sb) == 0 ?
+				0 : 1);
+		}
+		waitpid(pid2, &st, 0);
+		_exit(st == 0 && stat(path("fork"), &sb) == 0 ? 0 : 3);
+	}
+	waitpid(pid, &st, 0);
+	check_int("fork twice, close all fds, and access by a thread", 0, st);
+}
+
+/* the working directory in CHFS changed by fchdir is inherited by exec */
+static void
+t_fchdir_exec(void)
+{
+	char cwd[PATH_MAX];
+	int fd, out, st;
+	pid_t pid;
+
+	if (getcwd(cwd, sizeof(cwd)) == NULL) {
+		check_str("fchdir to CHFS, and exec", "getcwd",
+			strerror(errno));
+		return;
+	}
+	mkdir(path("fchdir"), 0755);
+	fd = create("fchdir/f");
+	xwrite(fd, "f\n", 2);
+	close(fd);
+	out = create("fchdir.out");
+	fd = open(path("fchdir"), O_RDONLY | O_DIRECTORY);
+	check_int("fchdir to a directory in CHFS", 0, fchdir(fd));
+	close(fd);
+	pid = fork();
+	if (pid == 0) {
+		dup2(out, 1);
+		/* a failed exec, and then exec */
+		execl("/nonexistent", "x", NULL);
+		execl("/bin/cat", "cat", "f", NULL);
+		_exit(127);
+	}
+	waitpid(pid, &st, 0);
+	check_int("fchdir to CHFS, a failed exec, and exec, status", 0, st);
+	close(out);
+	check_str("fchdir to CHFS, a failed exec, and exec", "f",
+		content("fchdir.out"));
+	if (chdir(cwd) == -1)
+		check_str("chdir back", "", strerror(errno));
+}
+
 static int child_fd;
 
 static int
@@ -598,6 +693,8 @@ main(int argc, char **argv)
 	dir = argv[1];
 	t_fork();
 	t_fork_child();
+	t_fork_exit_stdio();
+	t_fork_twice();
 	t_vfork_clone();
 	t_system();
 	/* posix_spawn is executed as fork when a file of CHFS is open */
@@ -616,6 +713,8 @@ main(int argc, char **argv)
 	keep = create("keep");
 	t_clone3_enosys();
 	close(keep);
+	/* the last, since the working directory is changed */
+	t_fchdir_exec();
 	printf("done: %d NG\n", ng);
 	return (ng > 0);
 }

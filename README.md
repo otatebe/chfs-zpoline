@@ -45,7 +45,7 @@ LD_PRELOAD=$PREFIX/lib/libzpoline.so program ...
 sh test/test.sh [dir]
 ```
 
-It tests fork, exec and `posix_spawn` with CHFS servers running and the environment variables set as above.  It requires bash, a C compiler, Python 3.9 or later, and glibc 2.34 or later.  dir is a new directory to be created in CHFS, default `cz-test-PID` in the first directory of LIBZPDIRS or /chfs, which is removed at the end.  Files flushed to the backend of CHFS remain there.  CZ_CGROUP specifies a writable directory of cgroup v2 to test `posix_spawnattr_setcgroup_np()`, which is skipped by default.  See test/test.sh for other options.  It takes a few minutes, since zpoline rewrites the code at each exec.
+It tests fork, exec and `posix_spawn` with CHFS servers running and the environment variables set as above.  It requires bash, a C compiler, Python 3.9 or later, and glibc 2.34 or later.  dir is a new directory to be created in CHFS, default `cz-test-PID` in the first directory of LIBZPDIRS or /chfs, which is removed at the end.  Files flushed to the backend of CHFS remain there.  CZ_CGROUP specifies a writable directory of cgroup v2 to test `posix_spawnattr_setcgroup_np()`, which is skipped by default.  See test/test.sh for other options.  It takes a few minutes, since zpoline rewrites the code at each exec.  Run it both with and without LIBZPDIRS, since some tests depend on it, e.g., a relative path in a local directory with LIBZPDIRS, and the root directory of CHFS without LIBZPDIRS.
 
 ## Fork and exec
 
@@ -60,6 +60,7 @@ It tests fork, exec and `posix_spawn` with CHFS servers running and the environm
 
 - The child of fork, or of `posix_spawn` executed as fork, by a thread other than the one that initialized CHFS cannot access CHFS, e.g., by file actions with a path in CHFS.  It can call exec, which inherits file descriptors of CHFS.
 - When `posix_spawn` is executed as fork, accesses to CHFS by other threads of the parent are blocked until the child calls exec or exits.  The child may deadlock when another thread of the parent holds a lock of the namespace of CHFS-zpoline, e.g., by malloc, as the child of fork.
+- A program executed without CHFS-zpoline cannot change the working directory to a directory only in CHFS, e.g., the daemon of Open MPI on another node started by ssh, and the ranks there start in the home directory.  Without LIBZPDIRS, the path starting with /chfs cannot be used.  `cd dir && exec program` by a shell with CHFS-zpoline works instead.  ssh with CHFS-zpoline aborts, since it closes all file descriptors at start, see #9.  To run Open MPI on several nodes, set the MCA parameter `plm_ssh_agent` to `env -u LD_PRELOAD ssh`.
 - When `posix_spawn` is not executed as fork, the child opens a file, e.g., by `posix_spawn_file_actions_addopen()`, and changes the working directory in the local file system, not in CHFS.
 - After clone with `CLONE_VM` but without `CLONE_VFORK` and `CLONE_THREAD`, which is not used by glibc, the process ID is checked at every system call, and writes to file descriptors of CHFS by the child go to `/dev/null`.
 - `_exit`, exit, exec or fork in a signal handler interrupting access to CHFS of the same thread deadlocks.
