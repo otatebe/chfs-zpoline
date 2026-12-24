@@ -1306,7 +1306,11 @@ spawn_fork_child_init(void)
  * CHFS is open, so that hook_exit() can flush it.  The exit handler is
  * registered at the first fork, since the exit handlers are called in the
  * reverse order of the registration, and the one calling the destructors is
- * registered after the constructor of libcz.
+ * registered after the constructor of libcz.  It is registered by the
+ * prepare handler of fork, not in hook_clone(), since fork() of glibc takes
+ * the malloc locks after calling it, and the registration may call malloc.
+ * hook_clone() registers it for other clones, such as _Fork(), which do not
+ * take the locks.
  */
 static int margo_init_pending;
 static int (*app_cxa_atexit)(void (*)(void *), void *, void *);
@@ -1331,8 +1335,15 @@ exit_handler_register(void)
 }
 
 static void
+atfork_prepare(void)
+{
+	exit_handler_register();
+}
+
+static void
 app_libc_init(void)
 {
+	int (*reg)(void (*)(void), void (*)(void), void (*)(void), void *);
 	void *h;
 
 	/* libc of the application, not of the namespace of libcz */
@@ -1342,6 +1353,11 @@ app_libc_init(void)
 	app_errno_location = (int *(*)(void))dlsym(h, "__errno_location");
 	app_cxa_atexit = (int (*)(void (*)(void *), void *, void *))dlsym(h,
 		"__cxa_atexit");
+	/* pthread_atfork() calls it, which is not in libc.so */
+	reg = (int (*)(void (*)(void), void (*)(void), void (*)(void),
+		void *))dlsym(h, "__register_atfork");
+	if (reg != NULL)
+		reg(atfork_prepare, NULL, NULL, NULL);
 }
 
 static long
