@@ -239,6 +239,52 @@ def stdin_shared():
     return (a, b, c)
 
 
+def chdir_chfs():
+    """the working directory in CHFS is inherited by exec"""
+    cwd = os.getcwd()
+    with open(path("cwd"), "w") as f:
+        f.write("cwd\n")
+    os.chdir(D)
+    try:
+        r = (os.getcwd(),
+             subprocess.run(["/bin/cat", "cwd"], capture_output=True).stdout,
+             subprocess.run(["/bin/cat", "cwd"], capture_output=True,
+                            close_fds=False).stdout,
+             subprocess.run(["/bin/pwd"], capture_output=True).stdout)
+    finally:
+        os.chdir(cwd)
+    return r
+
+
+def dir_fd():
+    """a file descriptor of a directory in CHFS is inherited by exec"""
+    os.makedirs(path("dirfd"), exist_ok=True)
+    with open(path("dirfd/f"), "w") as f:
+        f.write("f\n")
+    fd = os.open(path("dirfd"), os.O_RDONLY | os.O_DIRECTORY)
+    os.set_inheritable(fd, True)
+    child = ("import os; print(sorted(os.listdir(%d)), "
+             "open(os.open('f', os.O_RDONLY, dir_fd=%d)).read().strip()); "
+             "os.fchdir(%d); print(os.getcwd(), open('f').read().strip())"
+             % (fd, fd, fd))
+    r = subprocess.run([sys.executable, "-c", child], close_fds=False,
+                       capture_output=True, text=True)
+    os.close(fd)
+    return (r.returncode, r.stdout)
+
+
+def root_fd():
+    """a file descriptor of the root directory of CHFS without LIBZPDIRS"""
+    fd = os.open("/chfs", os.O_RDONLY | os.O_DIRECTORY)
+    os.set_inheritable(fd, True)
+    child = ("import os; os.fchdir(%d); print(os.getcwd(), %r in os.listdir())"
+             % (fd, D.split("/")[2]))
+    r = subprocess.run([sys.executable, "-c", child], close_fds=False,
+                       capture_output=True, text=True)
+    os.close(fd)
+    return (r.returncode, r.stdout)
+
+
 def spawn_results():
     """results of posix_spawn compared with those without CHFS-zpoline"""
     tmp = "/tmp/cz-test-%d" % os.getpid()
@@ -326,6 +372,14 @@ check("100 subprocess with another thread", True, subprocess_100)
 check("os.system with stdout in CHFS", (0, "a b c"), os_system)
 check("nested subprocess", (0, "p1 c1 g c2 p2"), nested)
 check("stdin in CHFS", (b"l1\n", b"l2\n", b"l3\n"), stdin_shared)
+check("chdir to CHFS, getcwd and exec",
+      (D, b"cwd\n", b"cwd\n", (D + "\n").encode()), chdir_chfs)
+check("directory fd inherited by exec",
+      (0, "['f'] f\n%s f\n" % path("dirfd")), dir_fd)
+if D.startswith("/chfs/"):
+    check("root directory fd inherited by exec", (0, "/chfs True\n"), root_fd)
+else:
+    print("root directory fd with LIBZPDIRS: skipped")
 check("posix_spawn errors and attributes as without CHFS-zpoline", True,
       spawn_compare)
 print("done: %d NG" % ng)
