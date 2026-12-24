@@ -363,7 +363,12 @@ reuse_thread(void *arg)
 		fd = open(p, O_WRONLY | O_CREAT, 0644);
 		if (fd == -1 || fstat(fd, &sb) == -1 || !S_ISREG(sb.st_mode))
 			__atomic_add_fetch(&reuse_lost, 1, __ATOMIC_RELAXED);
-		if (fd != -1)
+		if (fd == -1)
+			continue;
+		/* half of the threads close it by close_range */
+		if ((long)arg % 2)
+			syscall(SYS_close_range, fd, fd, 0);
+		else
 			close(fd);
 	}
 	return (NULL);
@@ -384,8 +389,66 @@ t_reuse(void)
 		pthread_create(&t[i], NULL, reuse_thread, (void *)i);
 	for (i = 0; i < 8; ++i)
 		pthread_join(t[i], NULL);
-	check_int("8 threads open and close files, lost mappings", 0,
-		reuse_lost);
+	check_int("8 threads open and close (or close_range) files, "
+		"lost mappings", 0, reuse_lost);
+}
+
+/* a file descriptor of CHFS beyond the first block of 1024 entries */
+static void
+t_high_fd(void)
+{
+	struct rlimit rl;
+	int fd, st;
+	pid_t pid;
+
+	pid = fork();
+	if (pid == 0) {
+		if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_max > 3000) {
+			rl.rlim_cur = rl.rlim_max;
+			setrlimit(RLIMIT_NOFILE, &rl);
+		}
+		fd = create("high");
+		if (fd == -1 || dup2(fd, 3000) != 3000)
+			_exit(2);
+		close(fd);
+		xwrite(3000, "high\n", 5);
+		_exit(close(3000) == 0 ? 0 : 1);
+	}
+	waitpid(pid, &st, 0);
+	if (WIFEXITED(st) && WEXITSTATUS(st) == 2) {
+		printf("file descriptor 3000: skipped\n");
+		return;
+	}
+	check_int("dup2 to file descriptor 3000, status", 0, st);
+	check_str("dup2 to file descriptor 3000", "high", content("high"));
+}
+
+/* opening a file of CHFS fails by EMFILE when no file descriptor is left */
+static void
+t_emfile(void)
+{
+	struct rlimit rl;
+	int fd, st, err = 0, i;
+	pid_t pid;
+
+	pid = fork();
+	if (pid == 0) {
+		fd = create("emfile");
+		if (fd == -1 || getrlimit(RLIMIT_NOFILE, &rl) == -1)
+			_exit(255);
+		rl.rlim_cur = fd + 3;
+		if (setrlimit(RLIMIT_NOFILE, &rl) == -1)
+			_exit(255);
+		for (i = 0; i < 10; ++i)
+			if (open(path("emfile"), O_RDONLY) == -1) {
+				err = errno;
+				break;
+			}
+		_exit(err == EMFILE ? 0 : 1);
+	}
+	waitpid(pid, &st, 0);
+	check_int("open a file of CHFS with no file descriptor left, EMFILE",
+		0, st);
 }
 
 /* the working directory in CHFS changed by fchdir is inherited by exec */
@@ -805,6 +868,8 @@ main(int argc, char **argv)
 	t_fork_twice();
 	t_fork_atexit();
 	t_reuse();
+	t_high_fd();
+	t_emfile();
 	t_vfork_clone();
 	t_system();
 	/* posix_spawn is executed as fork when a file of CHFS is open */

@@ -193,7 +193,10 @@ struct fd_ent {
 
 #define FD_BLOCK_SHIFT	10
 #define FD_BLOCK_SIZE	(1 << FD_BLOCK_SHIFT)
-/* 1048576 file descriptors, the default of /proc/sys/fs/nr_open */
+/*
+ * 1048576 file descriptors, the default of /proc/sys/fs/nr_open.  A file
+ * of CHFS is not opened by a larger number, which fails by ENOMEM.
+ */
 #define FD_BLOCK_NUM	1024
 
 static struct fd_ent *fd_block[FD_BLOCK_NUM];
@@ -301,12 +304,23 @@ alloc_fd_min(int min)
 	return (newfd);
 }
 
+/* decrements the reference count of a file descriptor of libchfs */
+static void
+unref_fd(int fd2)
+{
+	int ref = __atomic_sub_fetch(&FD_ENT(fd2)->ref, 1, __ATOMIC_ACQ_REL);
+
+	if (ref == 0)
+		chfs_close(fd2);
+	_ASSERT(ref >= 0);
+}
+
 /* removes the mapping of fd to a file descriptor of libchfs */
 static void
 unmap_fd(int fd)
 {
-	struct fd_ent *e = fd_ent(fd), *e2;
-	int fd2, ref;
+	struct fd_ent *e = fd_ent(fd);
+	int fd2;
 
 	if (e == NULL || __atomic_load_n(&e->fd, __ATOMIC_ACQUIRE) == -1)
 		return;
@@ -315,24 +329,24 @@ unmap_fd(int fd)
 	if (fd2 == -1)
 		return;
 	__atomic_store_n(&e->cloexec, 0, __ATOMIC_RELAXED);
-	e2 = fd_ent(fd2);
-	ref = __atomic_sub_fetch(&e2->ref, 1, __ATOMIC_ACQ_REL);
-	if (ref == 0)
-		chfs_close(fd2);
-	_ASSERT(ref >= 0);
+	unref_fd(fd2);
 }
 
 static int
 dup_internal(int oldfd, int newfd, int cloexec)
 {
 	struct fd_ent *e = FD_ENT(newfd);
+	int fd2;
 
-	/* if newfd is opened, close newfd */
-	unmap_fd(newfd);
 	__atomic_add_fetch(&FD_ENT(oldfd)->ref, 1, __ATOMIC_ACQ_REL);
 	__atomic_store_n(&e->cloexec, cloexec, __ATOMIC_RELAXED);
-	/* visible to other threads after the above */
-	__atomic_store_n(&e->fd, oldfd, __ATOMIC_RELEASE);
+	/*
+	 * visible to other threads after the above.  If newfd is opened,
+	 * close newfd, which may be replaced by other threads meanwhile.
+	 */
+	fd2 = __atomic_exchange_n(&e->fd, oldfd, __ATOMIC_ACQ_REL);
+	if (fd2 != -1)
+		unref_fd(fd2);
 	_DEBUG(printf("dup(%d, %d)\n", oldfd, newfd));
 	_DEBUG(fflush(stdout));
 	return (newfd);
@@ -358,6 +372,20 @@ dup_fd(int oldfd, int min, int cloexec)
 		return (-1);
 	}
 	return (dup_internal(oldfd, newfd, cloexec));
+}
+
+/* maps a new file descriptor to fd of libchfs, which is closed on error */
+static int
+map_new_fd(int fd, int cloexec)
+{
+	int newfd = dup_fd(fd, 0, cloexec), err;
+
+	if (newfd == -1) {
+		err = errno;
+		chfs_close(fd);
+		errno = err;
+	}
+	return (newfd);
 }
 
 static int
@@ -539,7 +567,7 @@ hook_open_internal(const char *path, int flags, mode_t mode, long a1)
 		ret = chfs_open(path, flags);
 	if (ret < 0)
 		return (hook_ret(ret, a1));
-	return (hook_ret(dup_fd(ret, 0, (flags & O_CLOEXEC) != 0), a1));
+	return (hook_ret(map_new_fd(ret, (flags & O_CLOEXEC) != 0), a1));
 }
 
 static long
@@ -1085,7 +1113,7 @@ hook_creat(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 		ret = chfs_create(path, O_CREAT|O_WRONLY|O_TRUNC, mode);
 		if (ret < 0)
 			return (hook_ret(ret, a1));
-		return (hook_ret(dup_fd(ret, 0, 0), a1));
+		return (hook_ret(map_new_fd(ret, 0), a1));
 	}
 	return (next_sys_call(a1, a2, a3, a4, a5, a6, a7));
 }
@@ -1323,9 +1351,7 @@ is_glibc_spawn(long a1, long a2, long a3)
 static int
 chfs_fd_in_use(void)
 {
-	int fd;
-
-	int n = fd_list_num();
+	int fd, n = fd_list_num();
 
 	for (fd = 0; fd < n; ++fd)
 		if (fd_get(fd) != -1)
