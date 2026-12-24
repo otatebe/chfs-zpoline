@@ -287,11 +287,72 @@ t_fork_twice(void)
 	check_int("fork twice, close all fds, and access by a thread", 0, st);
 }
 
+static void
+nop(void)
+{
+}
+
+static void *
+pause_thread(void *arg)
+{
+	pause();
+	return (arg);
+}
+
+/*
+ * fork by a multithreaded process after n exit handlers, executed by
+ * t_fork_atexit().  It deadlocked when the exit handler of CHFS-zpoline,
+ * registered at the first fork, allocated a new block of exit handlers
+ * while fork() of glibc held the malloc locks.
+ */
+static int
+fork_atexit(int n)
+{
+	pthread_t t;
+	int st;
+	pid_t pid;
+
+	alarm(20);
+	pthread_create(&t, NULL, pause_thread, NULL);
+	while (n-- > 0)
+		atexit(nop);
+	pid = fork();
+	if (pid == 0)
+		_exit(0);
+	if (pid == -1 || waitpid(pid, &st, 0) == -1 || st != 0)
+		_exit(1);
+	_exit(0);
+}
+
+/* the number of exit handlers filling a block of glibc is unknown */
+static void
+t_fork_atexit(void)
+{
+	char n[16];
+	int i, st, bad = 0;
+	pid_t pid;
+
+	for (i = 0; i <= 40; ++i) {
+		snprintf(n, sizeof(n), "%d", i);
+		pid = fork();
+		if (pid == 0) {
+			execl("/proc/self/exe", "fork-exec", "--atexit", n,
+				NULL);
+			_exit(127);
+		}
+		waitpid(pid, &st, 0);
+		if (st != 0)
+			++bad;
+	}
+	check_int("fork after 0-40 exit handlers with a thread, failures", 0,
+		bad);
+}
+
 /* the working directory in CHFS changed by fchdir is inherited by exec */
 static void
 t_fchdir_exec(void)
 {
-	char cwd[PATH_MAX];
+	char cwd[PATH_MAX], cwd2[3];
 	int fd, out, st;
 	pid_t pid;
 
@@ -308,6 +369,11 @@ t_fchdir_exec(void)
 	fd = open(path("fchdir"), O_RDONLY | O_DIRECTORY);
 	check_int("fchdir to a directory in CHFS", 0, fchdir(fd));
 	close(fd);
+	errno = 0;
+	check_int("getcwd in CHFS with a small buffer, ERANGE", ERANGE,
+		getcwd(cwd2, 3) == NULL ? errno : 0);
+	check_int("chdir to a file in CHFS, ENOTDIR", ENOTDIR,
+		chdir("f") == -1 ? errno : 0);
 	pid = fork();
 	if (pid == 0) {
 		dup2(out, 1);
@@ -686,6 +752,8 @@ main(int argc, char **argv)
 {
 	int keep;
 
+	if (argc == 3 && strcmp(argv[1], "--atexit") == 0)
+		return (fork_atexit(atoi(argv[2])));
 	if (argc < 2) {
 		fprintf(stderr, "usage: %s dir [cgroup]\n", argv[0]);
 		return (2);
@@ -695,6 +763,7 @@ main(int argc, char **argv)
 	t_fork_child();
 	t_fork_exit_stdio();
 	t_fork_twice();
+	t_fork_atexit();
 	t_vfork_clone();
 	t_system();
 	/* posix_spawn is executed as fork when a file of CHFS is open */
