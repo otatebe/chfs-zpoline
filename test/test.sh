@@ -88,6 +88,19 @@ if [ -x /bin/bash ]; then
 		"$(content $D/s5) $(cat $T/s5)"
 	$P bash -c "env -u LD_PRELOAD /bin/echo x > $D/s6" 2> /dev/null
 	check "program without CHFS-zpoline fails" "1" "$?"
+	(cd $T && $P bash -c "cd $D && /bin/cat s1 && /bin/pwd" > $T/s7)
+	check "cd to a directory in CHFS, and exec" "hello $D" \
+		"$(tr '\n' ' ' < $T/s7 | sed 's/ $//')"
+	if [ -n "${LIBZPDIRS:-}" ]; then
+		echo local > $T/l
+		check "relative path in a local directory" "local" \
+			"$(cd $T && $P /bin/cat l)"
+		check "cd to a local directory from CHFS, and exec" "local" \
+			"$($P bash -c "cd $D && cd $T && /bin/cat l")"
+	else
+		echo "local directory without LIBZPDIRS: skipped"
+		SKIP=$((SKIP + 1))
+	fi
 else
 	echo "shell: skipped, no bash"
 	SKIP=$((SKIP + 1))

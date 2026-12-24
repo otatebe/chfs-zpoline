@@ -53,7 +53,14 @@ static long next_sys_call(long a1, long a2, long a3, long a4, long a5,
 	return (ret);
 }
 
+/*
+ * A relative path is in CHFS when is_cwd_chfs is set.  At first, it is set
+ * when the working directory of the kernel is in LIBZPDIRS, or always
+ * without LIBZPDIRS, see cwd_init().  cwd_changed is set by chdir to a
+ * directory in CHFS, which is not known by the kernel.
+ */
 static int is_cwd_chfs = 1;
+static int cwd_changed = 0;
 
 #define CHFS_DIR	"/chfs"
 #define CHFS_LEN	5
@@ -94,6 +101,33 @@ hook_init()
 	for (i = 0; i < hook_dir_len; ++i)
 		printf("hook dir[%d] = %s\n", i, hook_dir[i]);
 #endif
+}
+
+static int is_chfs_path(char *);
+
+/* called after chfs_init(), which sets the working directory of libchfs */
+static void
+cwd_init(void)
+{
+	char *cwd;
+
+	if (hook_dir_len == 0)
+		return;
+	cwd = get_current_dir_name();
+	if (cwd == NULL)
+		return;
+	is_cwd_chfs = is_chfs_path(cwd);
+	free(cwd);
+}
+
+/*
+ * whether the working directory is passed to the new program by exec, which
+ * starts with the working directory of the kernel, see cwd_init()
+ */
+static int
+cwd_export_needed(void)
+{
+	return (is_cwd_chfs ? cwd_changed : hook_dir_len == 0);
 }
 
 #include <ctype.h>
@@ -707,41 +741,34 @@ hook_statfs(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 	return (next_sys_call(a1, a2, a3, a4, a5, a6, a7));
 }
 
+/*
+ * getcwd(2), which returns the length including the terminating null.  The
+ * working directory in CHFS is returned when it is changed by chdir, or
+ * when the working directory of the kernel is in LIBZPDIRS.
+ */
 static long
 hook_getcwd(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 {
-#if 0
 	char *buf = (char *)a2, *p;
+	const char *prefix = hook_dir_len == 0 ? CHFS_DIR : "", *q;
 	size_t size = (size_t)a3, len;
 
-	if (is_cwd_chfs) {
-		p = chfs_path_at(AT_FDCWD, "");
-		if (p != NULL) {
-			len = CHFS_LEN + 1;
-			if (p[0] != '\0')
-				len += 1 + strlen(p);
-			if (buf != NULL && size < len) {
-				free(p);
-				errno = ERANGE;
-				return ((long)NULL);
-			}
-			if (buf == NULL)
-				buf = malloc(len);
-			if (buf == NULL) {
-				free(p);
-				return ((long)NULL);
-			}
-			strcpy(buf, CHFS_DIR);
-			if (p[0] != '\0') {
-				strcat(buf, "/");
-				strcat(buf, p);
-			}
-			free(p);
-			return ((long)buf);
-		}
+	if (!is_cwd_chfs || (hook_dir_len == 0 && !cwd_changed))
+		return (next_sys_call(a1, a2, a3, a4, a5, a6, a7));
+	p = chfs_path_at(AT_FDCWD, "");
+	if (p == NULL)
+		return (hook_ret(-1, a1));
+	/* "/chfs", not "/chfs/", for the root without LIBZPDIRS */
+	q = prefix[0] != '\0' && strcmp(p, "/") == 0 ? "" : p;
+	len = strlen(prefix) + strlen(q) + 1;
+	if (len > size) {
+		free(p);
+		return (-ERANGE);
 	}
-#endif
-	return (next_sys_call(a1, a2, a3, a4, a5, a6, a7));
+	strcpy(buf, prefix);
+	strcat(buf, q);
+	free(p);
+	return (len);
 }
 
 static long
@@ -749,31 +776,37 @@ hook_chdir(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 {
 	char *path = (char *)a2;
 	int ret;
+	long r;
 
 	if (IS_CHFS(path)) {
 		ret = chfs_chdir(path);
 		if (ret == 0)
-			is_cwd_chfs = 1;
+			is_cwd_chfs = cwd_changed = 1;
 		return (hook_ret(ret, a1));
 	} else if (path != NULL && path[0] != '/' && is_cwd_chfs)
 		return (hook_ret(chfs_chdir(path), a1));
-	is_cwd_chfs = 0;
-	return (next_sys_call(a1, a2, a3, a4, a5, a6, a7));
+	r = next_sys_call(a1, a2, a3, a4, a5, a6, a7);
+	if (r == 0)
+		is_cwd_chfs = 0;
+	return (r);
 }
 
 static long
 hook_fchdir(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 {
 	int fd = (int)a2, ret;
+	long r;
 
 	if (is_chfs_fd(&fd)) {
 		ret = chfs_fchdir(fd);
 		if (ret == 0)
-			is_cwd_chfs = 1;
+			is_cwd_chfs = cwd_changed = 1;
 		return (hook_ret(ret, a1));
 	}
-	is_cwd_chfs = 0;
-	return (next_sys_call(a1, a2, a3, a4, a5, a6, a7));
+	r = next_sys_call(a1, a2, a3, a4, a5, a6, a7);
+	if (r == 0)
+		is_cwd_chfs = 0;
+	return (r);
 }
 
 static long
@@ -1331,14 +1364,15 @@ hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 	/*
 	 * The child of posix_spawn shares the memory with the parent, and
 	 * cannot access CHFS without changing the state of the parent.  When
-	 * a file descriptor of CHFS is open, posix_spawn is executed as fork
-	 * with CLONE_VFORK, so that file descriptors of CHFS are inherited by
-	 * exec, and file actions access CHFS.  The parent is still suspended
-	 * until the child calls exec or exits.  The child returns to the
-	 * caller directly as with CLONE_VM, since zpoline has pushed the
-	 * return address to the new stack.
+	 * a file descriptor of CHFS is open, or the working directory is
+	 * passed by exec, posix_spawn is executed as fork with CLONE_VFORK, so
+	 * that they are inherited by exec, and file actions access CHFS.  The
+	 * parent is still suspended until the child calls exec or exits.  The
+	 * child returns to the caller directly as with CLONE_VM, since zpoline
+	 * has pushed the return address to the new stack.
 	 */
-	if (vm_child && is_glibc_spawn(a1, a2, a3) && chfs_fd_in_use()) {
+	if (vm_child && is_glibc_spawn(a1, a2, a3) &&
+		(chfs_fd_in_use() || cwd_export_needed())) {
 		pthread_mutex_lock(&spawn_mutex);
 		/* otherwise, executed as before */
 		if (spawn_err_init() == 0)
@@ -1487,24 +1521,24 @@ is_memfd(int fd, const char *name)
 static int
 exec_export(void)
 {
-	int fd, fd2, i, n = 0, nmap = 0, rfd, *t;
+	int fd, fd2, i, n = 0, nmap = 0, rfd, *t, cwd = cwd_export_needed();
 	char *exported, *s;
 
 	exec_nfds = 0;
 	exec_shared_fd = -1;
-	if (fd_num == 0)
-		return (-1);
-	if ((t = realloc(exec_fds, fd_num * sizeof(int))) == NULL)
-		return (-1);
-	exec_fds = t;
+	if (fd_num > 0) {
+		if ((t = realloc(exec_fds, fd_num * sizeof(int))) == NULL)
+			return (-1);
+		exec_fds = t;
+	}
 	for (fd = 0; fd < fd_num; ++fd)
 		if (fd_list[fd].fd != -1 && !fd_list[fd].cloexec &&
 			is_dev_null(fd, 0))
 			exec_fds[n++] = fd;
 	exec_nfds = n;
-	if (n == 0)
+	if (n == 0 && !cwd)
 		return (-1);
-	if ((exported = calloc(fd_num, 1)) == NULL)
+	if ((exported = calloc(fd_num + 1, 1)) == NULL)
 		return (-1);
 	/* FD_CLOEXEC is cleared just before exec, see hook_exec() */
 	rfd = memfd_create(EXEC_MEMFD, MFD_CLOEXEC);
@@ -1514,6 +1548,14 @@ exec_export(void)
 	}
 	exec_shared_fd = chfs_exec_shared_fd();
 	dprintf(rfd, "%s %d %d\n", EXEC_MAGIC, getpid(), exec_shared_fd);
+	/* the working directory in CHFS, or the one of the kernel */
+	if (cwd && is_cwd_chfs && (s = chfs_path_at(AT_FDCWD, "")) != NULL) {
+		dprintf(rfd, "C %zu\n%s\n", strlen(s), s);
+		free(s);
+	} else if (cwd && !is_cwd_chfs)
+		dprintf(rfd, "L\n");
+	else
+		cwd = 0;
 	for (i = 0; i < n; ++i) {
 		fd2 = fd_list[exec_fds[i]].fd;
 		if (exported[fd2])
@@ -1536,7 +1578,7 @@ exec_export(void)
 		++nmap;
 	}
 	free(exported);
-	if (nmap == 0) {
+	if (nmap == 0 && !cwd) {
 		close(rfd);
 		return (-1);
 	}
@@ -1689,6 +1731,19 @@ exec_import(char *buf, int rfd)
 			map[nmap++].new = chfs_fd_import(s);
 			free(s);
 			p += n + len;
+		} else if (sscanf(p, "C %zu\n%n", &len, &n) == 1 && n > 0) {
+			if (strlen(p + n) < len)
+				break;
+			s = strndup(p + n, len);
+			if (s == NULL)
+				break;
+			if (chfs_chdir(s) == 0)
+				is_cwd_chfs = cwd_changed = 1;
+			free(s);
+			p += n + len;
+		} else if (strncmp(p, "L\n", 2) == 0) {
+			is_cwd_chfs = 0;
+			p += 1;
 		} else if (sscanf(p, "M %d %d\n%n", &fd, &fd2, &n) == 2 &&
 			n > 0) {
 			for (i = 0; i < nmap && map[i].old != fd2; ++i)
@@ -1780,15 +1835,15 @@ hook_statx(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 
 /*
  * The child of clone with CLONE_VM but without CLONE_THREAD, such as
- * posix_spawn when no file descriptor of CHFS is open (otherwise it is
- * executed as fork, see hook_clone()), shares the memory of the parent
- * until exec, and should not change the state of the parent nor call
- * libchfs.  It does not share the file descriptor table.  System calls are
- * sent to the kernel except the following.  A file descriptor of CHFS
- * duplicated or changed by the child is replaced by /dev/null with O_PATH,
- * which fails by EBADF.  At exec, file descriptors of CHFS not changed by
- * the child are also replaced unless FD_CLOEXEC is set.  They are not
- * inherited by the new program, but the numbers are not reused there.
+ * posix_spawn when it is not executed as fork (see hook_clone()), shares
+ * the memory of the parent until exec, and should not change the state of
+ * the parent nor call libchfs.  It does not share the file descriptor
+ * table.  System calls are sent to the kernel except the following.  A file
+ * descriptor of CHFS duplicated or changed by the child is replaced by
+ * /dev/null with O_PATH, which fails by EBADF.  At exec, file descriptors of
+ * CHFS not changed by the child are also replaced unless FD_CLOEXEC is set.
+ * They are not inherited by the new program, but the numbers are not reused
+ * there.
  */
 
 /* a file descriptor of CHFS not changed by the child */
@@ -2063,6 +2118,7 @@ __hook_init(long placeholder __attribute__((unused)),
 	hook_init();
 	buf = exec_import_read(&rfd);
 	chfs_init(NULL);
+	cwd_init();
 	atfork_register();
 	chfs_pid = getpid();
 	shared_fd = chfs_exec_shared_fd();
