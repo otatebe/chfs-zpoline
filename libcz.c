@@ -19,6 +19,7 @@
 #include <pthread.h>
 #include <sys/wait.h>
 #include <chfs.h>
+#include <abt.h>
 
 const char *syscall_string(int);
 
@@ -304,32 +305,40 @@ alloc_fd_min(int min)
 	return (newfd);
 }
 
-/* decrements the reference count of a file descriptor of libchfs */
-static void
+/*
+ * decrements the reference count of a file descriptor of libchfs, and
+ * closes it when it is not referred to.  It returns -1 with errno when the
+ * write-back fails at close.
+ */
+static int
 unref_fd(int fd2)
 {
 	int ref = __atomic_sub_fetch(&FD_ENT(fd2)->ref, 1, __ATOMIC_ACQ_REL);
 
-	if (ref == 0)
-		chfs_close(fd2);
 	_ASSERT(ref >= 0);
+	if (ref == 0)
+		return (chfs_close(fd2));
+	return (0);
 }
 
-/* removes the mapping of fd to a file descriptor of libchfs */
-static void
+/*
+ * removes the mapping of fd to a file descriptor of libchfs.  It returns -1
+ * with errno when the write-back fails at close.
+ */
+static int
 unmap_fd(int fd)
 {
 	struct fd_ent *e = fd_ent(fd);
 	int fd2;
 
 	if (e == NULL || __atomic_load_n(&e->fd, __ATOMIC_ACQUIRE) == -1)
-		return;
+		return (0);
 	/* fd may be closed by other threads */
 	fd2 = __atomic_exchange_n(&e->fd, -1, __ATOMIC_ACQ_REL);
 	if (fd2 == -1)
-		return;
+		return (0);
 	__atomic_store_n(&e->cloexec, 0, __ATOMIC_RELAXED);
-	unref_fd(fd2);
+	return (unref_fd(fd2));
 }
 
 static int
@@ -586,18 +595,21 @@ hook_open(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 static long
 hook_close(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 {
-	int fd = (int)a2, fd2;
+	int fd = (int)a2, fd2, r, save_errno;
 
 	fd2 = fd;
 	if (is_chfs_fd(&fd2)) {
 		/*
 		 * removes the mapping before closing, since the number may be
-		 * reused by other threads after closing
+		 * reused by other threads after closing.  The error of the
+		 * write-back is reported, but the file descriptor is closed.
 		 */
-		unmap_fd(fd);
+		r = unmap_fd(fd);
+		save_errno = errno;
 		if (close(fd) == -1)
 			perror("close");
-		return (hook_ret(0, a1));
+		errno = save_errno;
+		return (hook_ret(r, a1));
 	}
 	/* see hook_close_range() */
 	if (fd >= 0 && fd == shared_fd && fd == chfs_exec_shared_fd())
@@ -1454,9 +1466,19 @@ exit_handler_register(void)
 	app_cxa_atexit(exit_handler, NULL, NULL);
 }
 
+/*
+ * The TLS of Argobots, which is loaded by dlmopen, is allocated by malloc of
+ * the libc of the application at the first access by each thread.  It is
+ * allocated here, since fork() of glibc takes the malloc locks after calling
+ * it, and chfs_fork_prepare() in hook_clone() accesses the TLS, which
+ * deadlocks when a new thread forks at first.
+ */
 static void
 atfork_prepare(void)
 {
+	ABT_xstream xstream;
+
+	ABT_self_get_xstream(&xstream);
 	exit_handler_register();
 }
 

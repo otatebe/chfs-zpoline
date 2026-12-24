@@ -393,6 +393,47 @@ t_reuse(void)
 		"lost mappings", 0, reuse_lost);
 }
 
+static int thread_fork_fd;
+
+static void *
+thread_fork(void *arg)
+{
+	int st;
+	pid_t pid;
+
+	pid = fork();
+	if (pid == 0)
+		_exit(write(thread_fork_fd, "c", 1) == -1 && errno == EIO ?
+			0 : 1);
+	if (pid == -1 || waitpid(pid, &st, 0) == -1)
+		st = -1;
+	return ((void *)(long)st);
+}
+
+/*
+ * the child of fork by a thread other than the one that initialized CHFS
+ * cannot access CHFS.  write fails by EIO, and does not change the file
+ * position, see #20.  fork by a new thread deadlocked, since the TLS of
+ * Argobots was allocated while glibc held the malloc locks.
+ */
+static void
+t_thread_fork_write(void)
+{
+	pthread_t t;
+	void *st = (void *)-1L;
+
+	thread_fork_fd = create("thread-fork");
+	xwrite(thread_fork_fd, "p", 1);
+	if (pthread_create(&t, NULL, thread_fork, NULL) == 0)
+		pthread_join(t, &st);
+	xwrite(thread_fork_fd, "p", 1);
+	close(thread_fork_fd);
+	check_int("write by the child of fork by a thread, EIO", 0,
+		(int)(long)st);
+	check_str("write by the child of fork by a thread, file", "pp",
+		content("thread-fork"));
+}
+
 /* a file descriptor of CHFS beyond the first block of 1024 entries */
 static void
 t_high_fd(void)
@@ -868,6 +909,7 @@ main(int argc, char **argv)
 	t_fork_twice();
 	t_fork_atexit();
 	t_reuse();
+	t_thread_fork_write();
 	t_high_fd();
 	t_emfile();
 	t_vfork_clone();
