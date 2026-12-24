@@ -23,6 +23,7 @@
 #include <sys/wait.h>
 #include <sys/time.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
@@ -181,6 +182,52 @@ t_fork(void)
 	xwrite(fd, "p", 1);
 	close(fd);
 	check_int("_Fork shared position", sizeof(buf) + 1, size("fork"));
+}
+
+static void *
+stat_thread(void *arg)
+{
+	struct stat sb;
+
+	return ((void *)(long)stat(arg, &sb));
+}
+
+/* the child of fork accesses CHFS after closing all fds, or by a thread */
+static void
+t_fork_child(void)
+{
+	struct rlimit rl = { 0, 0 };
+	struct stat sb;
+	pthread_t t;
+	void *r;
+	int fd, mode, st;
+	pid_t pid;
+	static const char *name[] = {
+		"fork, close all fds, and access",
+		"fork, close_range, and access",
+		"fork, and access by a new thread"
+	};
+
+	for (mode = 0; mode < 3; ++mode) {
+		pid = fork();
+		if (pid == 0) {
+			/* no core dump of the large address space of zpoline */
+			setrlimit(RLIMIT_CORE, &rl);
+			if (mode == 0)
+				for (fd = 3; fd < 1024; ++fd)
+					close(fd);
+			else if (mode == 1)
+				syscall(SYS_close_range, 3, ~0U, 0);
+			if (mode < 2)
+				_exit(stat(path("fork"), &sb) == 0 ? 0 : 1);
+			if (pthread_create(&t, NULL, stat_thread, path("fork")))
+				_exit(2);
+			pthread_join(t, &r);
+			_exit(r == NULL ? 0 : 1);
+		}
+		waitpid(pid, &st, 0);
+		check_int(name[mode], 0, st);
+	}
 }
 
 static int child_fd;
@@ -550,6 +597,7 @@ main(int argc, char **argv)
 	}
 	dir = argv[1];
 	t_fork();
+	t_fork_child();
 	t_vfork_clone();
 	t_system();
 	/* posix_spawn is executed as fork when a file of CHFS is open */

@@ -50,6 +50,7 @@ It tests fork, exec and `posix_spawn` with CHFS servers running and the environm
 ## Fork and exec
 
 - The file position of a file in CHFS is shared by the parent and the child after fork, as other file systems.
+- The child of fork connects to the CHFS servers at the first access to CHFS, or just before it creates a thread, so that it can close all file descriptors before exec, e.g., `prterun` of Open MPI.  When it closes them after an access to CHFS, the following access aborts, see #9.
 - vfork is executed as fork, which is allowed by POSIX.1-2001.  The parent is not suspended until the child calls exec or exits, and changes of the memory by the child are not seen by the parent.
 - File descriptors of regular files and directories in CHFS without `FD_CLOEXEC` are inherited by exec, e.g., `/bin/echo hello > file`, when the new program is also executed with CHFS-zpoline.  The working directory in CHFS is also inherited, e.g., `cd dir && /bin/ls`.  They are passed by a memfd and the environment variable `CHFS_EXEC_FD`.  A program without CHFS-zpoline fails to access the file descriptors by `EBADF`, inherits the memfds as file descriptors, and starts in the working directory of the kernel, which is not changed by `chdir` to a directory in CHFS.  The position of `getdents` of a directory is not inherited.
 - A program starts in the working directory of the kernel.  A relative path is in CHFS when the working directory is in LIBZPDIRS, or always without LIBZPDIRS.  `getcwd` returns the working directory in CHFS after `chdir` to it.

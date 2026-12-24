@@ -1285,63 +1285,78 @@ spawn_fork_child_init(void)
 }
 
 /*
- * The child of fork of glibc in a multithreaded process cannot call
- * chfs_init_margo() in hook_clone().  fork() of glibc takes the malloc locks
- * of the application before the clone system call, and releases them in the
- * child after it returns.  chfs_init_margo() creates threads, and the
- * dynamic linker, which is shared by the namespace of libcz, allocates the
- * TLS by malloc of the application, which waits for the locks forever.
- * chfs_init_margo() is called by the child handler of fork registered to
- * the libc of the application, which is called after the locks are released.
+ * margo of the child of fork is initialized at the first RPC, not in
+ * hook_clone().  The child often closes all file descriptors before exec,
+ * such as prterun of Open MPI, which would close the sockets of margo
+ * initialized before, and accessing CHFS after that would abort.  When the
+ * child creates a thread before an RPC, it is initialized just before by
+ * the thread of fork, since the new thread cannot initialize it, see
+ * chfs_init_margo().  It is not initialized in hook_clone() of fork, since
+ * fork() of glibc takes the malloc locks of the application before the
+ * clone system call, and releases them in the child after it returns.
+ * chfs_init_margo() creates threads, and the dynamic linker, which is shared
+ * by the namespace of libcz, allocates the TLS by malloc of the application,
+ * which would wait for the locks forever.
+ *
+ * exit() calls the destructors of the libraries of the namespace of libcz,
+ * such as libfabric, which cannot be initialized after that.  margo is
+ * initialized by an exit handler before them, when a file descriptor of
+ * CHFS is open, so that hook_exit() can flush it.  The exit handler is
+ * registered at the first fork, since the exit handlers are called in the
+ * reverse order of the registration, and the one calling the destructors is
+ * registered after the constructor of libcz.
  */
-static int atfork_registered;
 static int margo_init_pending;
-
-/* flags of the clone system call by fork() of glibc */
-#define GLIBC_FORK_FLAGS (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | SIGCHLD)
+static int (*app_cxa_atexit)(void (*)(void *), void *, void *);
+static int exit_handler_registered;
 
 static void
-atfork_child(void)
+exit_handler(void *arg)
 {
-	if (margo_init_pending) {
+	if (margo_init_pending && chfs_fd_in_use()) {
 		margo_init_pending = 0;
 		chfs_init_margo();
 	}
 }
 
 static void
-atfork_register(void)
+exit_handler_register(void)
 {
-	int (*reg)(void (*)(void), void (*)(void), void (*)(void), void *);
+	if (app_cxa_atexit == NULL || __atomic_exchange_n(
+			&exit_handler_registered, 1, __ATOMIC_SEQ_CST))
+		return;
+	app_cxa_atexit(exit_handler, NULL, NULL);
+}
+
+static void
+app_libc_init(void)
+{
 	void *h;
 
 	/* libc of the application, not of the namespace of libcz */
 	h = dlmopen(LM_ID_BASE, "libc.so.6", RTLD_NOW | RTLD_NOLOAD);
 	if (h == NULL)
 		return;
-	/* pthread_atfork() calls it, which is not in libc.so */
-	reg = (int (*)(void (*)(void), void (*)(void), void (*)(void),
-		void *))dlsym(h, "__register_atfork");
-	if (reg != NULL && reg(NULL, NULL, atfork_child, NULL) == 0)
-		atfork_registered = 1;
 	app_errno_location = (int *(*)(void))dlsym(h, "__errno_location");
+	app_cxa_atexit = (int (*)(void (*)(void *), void *, void *))dlsym(h,
+		"__cxa_atexit");
 }
 
 static long
 hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 {
-	int new_process, vm_child, glibc_fork, spawn_fork = 0;
+	int new_process, vm_child, spawn_fork = 0;
 	uint64_t flags = 0;
 	/* not clone_pid, which may be changed by clone in other threads */
 	long pid;
 
 	/*
 	 * vfork shares the memory and the stack with the parent.  The child
-	 * returns through this hook and calls chfs_init_margo(), which
-	 * overwrites the stack and the margo state of the parent.  Use fork
-	 * instead, which is a valid implementation of vfork.  vfork of glibc
-	 * does not take the malloc locks, though another thread may hold one
-	 * of them at fork, which is not reset in the child.
+	 * returns through this hook and calls chfs_fork_child(), which
+	 * overwrites the stack and the state of libchfs of the parent.  Use
+	 * fork instead, which is a valid implementation of vfork.  vfork of
+	 * glibc does not take the malloc locks, though another thread may hold
+	 * one of them at fork, which is not reset in the child.
 	 */
 	if (a1 == SYS_vfork)
 		a1 = SYS_fork;
@@ -1351,8 +1366,6 @@ hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 		flags = *(uint64_t *)a2;
 	/* a new process, not a thread */
 	new_process = a1 == SYS_fork || !(flags & CLONE_VM);
-	/* fork() of glibc, which calls the child handler of fork */
-	glibc_fork = a1 == SYS_clone && flags == GLIBC_FORK_FLAGS;
 	/*
 	 * a new process sharing the memory, such as posix_spawn.  The child
 	 * returns to the caller directly without returning here.  While it
@@ -1361,6 +1374,11 @@ hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 	 * and the process ID is always checked after that.
 	 */
 	vm_child = !new_process && !(flags & CLONE_THREAD);
+	/* a thread of the child of fork, see margo_init_pending */
+	if ((flags & CLONE_THREAD) && margo_init_pending) {
+		margo_init_pending = 0;
+		chfs_init_margo();
+	}
 	/*
 	 * The child of posix_spawn shares the memory with the parent, and
 	 * cannot access CHFS without changing the state of the parent.  When
@@ -1392,10 +1410,12 @@ hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 		new_process = 1;
 		__atomic_store_n(&spawn_fork_pending, 1, __ATOMIC_SEQ_CST);
 	}
-	if (new_process)
+	if (new_process) {
+		exit_handler_register();
 		chfs_fork_prepare();
-	else if (vm_child)
+	} else if (vm_child) {
 		__atomic_add_fetch(&spawn_active, 1, __ATOMIC_SEQ_CST);
+	}
 	pid = next_sys_call(a1, a2, a3, a4, a5, a6, a7);
 	if (vm_child && (pid < 0 || (flags & CLONE_VFORK)))
 		__atomic_sub_fetch(&spawn_active, 1, __ATOMIC_SEQ_CST);
@@ -1411,12 +1431,8 @@ hook_clone(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 	}
 	if (pid == 0) {
 		spawn_reset_child();
-		/* before chfs_init_margo(), which may use the fd table */
 		chfs_fork_child();
-		if (glibc_fork && atfork_registered)
-			margo_init_pending = 1;	/* see atfork_child() */
-		else
-			chfs_init_margo();
+		margo_init_pending = 1;
 	} else if (new_process) {
 		if (pid < 0)
 			chfs_fork_cancel();
@@ -2119,7 +2135,7 @@ __hook_init(long placeholder __attribute__((unused)),
 	buf = exec_import_read(&rfd);
 	chfs_init(NULL);
 	cwd_init();
-	atfork_register();
+	app_libc_init();
 	chfs_pid = getpid();
 	shared_fd = chfs_exec_shared_fd();
 	if (buf != NULL)
