@@ -755,6 +755,8 @@ hook_getcwd(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 
 	if (!is_cwd_chfs || (hook_dir_len == 0 && !cwd_changed))
 		return (next_sys_call(a1, a2, a3, a4, a5, a6, a7));
+	if (buf == NULL)
+		return (-EFAULT);
 	p = chfs_path_at(AT_FDCWD, "");
 	if (p == NULL)
 		return (hook_ret(-1, a1));
@@ -778,13 +780,13 @@ hook_chdir(long a1, long a2, long a3, long a4, long a5, long a6, long a7)
 	int ret;
 	long r;
 
+	/* a relative path is also in CHFS when is_cwd_chfs is set */
 	if (IS_CHFS(path)) {
 		ret = chfs_chdir(path);
 		if (ret == 0)
 			is_cwd_chfs = cwd_changed = 1;
 		return (hook_ret(ret, a1));
-	} else if (path != NULL && path[0] != '/' && is_cwd_chfs)
-		return (hook_ret(chfs_chdir(path), a1));
+	}
 	r = next_sys_call(a1, a2, a3, a4, a5, a6, a7);
 	if (r == 0)
 		is_cwd_chfs = 0;
@@ -1747,7 +1749,10 @@ exec_import(char *buf, int rfd)
 			map[nmap++].new = chfs_fd_import(s);
 			free(s);
 			p += n + len;
-		} else if (sscanf(p, "C %zu\n%n", &len, &n) == 1 && n > 0) {
+		} else if (sscanf(p, "C %zu%n", &len, &n) == 1 && n > 0 &&
+			p[n] == '\n') {
+			/* "\n" in the format skips the spaces of the path */
+			++n;
 			if (strlen(p + n) < len)
 				break;
 			s = strndup(p + n, len);
