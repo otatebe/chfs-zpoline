@@ -348,6 +348,46 @@ t_fork_atexit(void)
 		bad);
 }
 
+static int reuse_lost;
+
+static void *
+reuse_thread(void *arg)
+{
+	char p[PATH_MAX];
+	struct stat sb;
+	int i, fd;
+
+	/* not path(), which is not thread-safe */
+	snprintf(p, sizeof(p), "%s/reuse-%ld", dir, (long)arg);
+	for (i = 0; i < 3000; ++i) {
+		fd = open(p, O_WRONLY | O_CREAT, 0644);
+		if (fd == -1 || fstat(fd, &sb) == -1 || !S_ISREG(sb.st_mode))
+			__atomic_add_fetch(&reuse_lost, 1, __ATOMIC_RELAXED);
+		if (fd != -1)
+			close(fd);
+	}
+	return (NULL);
+}
+
+/*
+ * threads open and close files of CHFS concurrently.  The mapping of a
+ * file descriptor was removed after closing it, when another thread opened
+ * a file with the same number meanwhile, see #8.
+ */
+static void
+t_reuse(void)
+{
+	pthread_t t[8];
+	long i;
+
+	for (i = 0; i < 8; ++i)
+		pthread_create(&t[i], NULL, reuse_thread, (void *)i);
+	for (i = 0; i < 8; ++i)
+		pthread_join(t[i], NULL);
+	check_int("8 threads open and close files, lost mappings", 0,
+		reuse_lost);
+}
+
 /* the working directory in CHFS changed by fchdir is inherited by exec */
 static void
 t_fchdir_exec(void)
@@ -764,6 +804,7 @@ main(int argc, char **argv)
 	t_fork_exit_stdio();
 	t_fork_twice();
 	t_fork_atexit();
+	t_reuse();
 	t_vfork_clone();
 	t_system();
 	/* posix_spawn is executed as fork when a file of CHFS is open */
