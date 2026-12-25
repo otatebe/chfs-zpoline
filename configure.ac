@@ -1,5 +1,5 @@
 AC_PREREQ([2.69])
-AC_INIT([CHFS-zpoline], [0.1.0], [miyauchi@hpcs.cs.tsukuba.ac.jp])
+AC_INIT([CHFS-zpoline], [0.2.0], [miyauchi@hpcs.cs.tsukuba.ac.jp])
 AM_INIT_AUTOMAKE([foreign subdir-objects])
 AC_CONFIG_SRCDIR([libcz.c])
 AC_CONFIG_HEADERS([config.h])
@@ -15,7 +15,7 @@ AC_ENABLE_SHARED
 AC_DISABLE_STATIC
 LT_INIT
 
-PKG_CHECK_MODULES([CHFS], [chfs])
+PKG_CHECK_MODULES([CHFS], [chfs >= 3.2.0])
 AC_CHECK_HEADERS([dis-asm.h])
 
 AC_CONFIG_FILES([Makefile])

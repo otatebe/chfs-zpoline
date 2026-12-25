@@ -4,7 +4,7 @@ Syscall interception library for [CHFS](https://github.com/otatebe/chfs) using [
 
 ## Dependency
 
-- CHFS
+- CHFS 3.2.0 or later
 - binutils (zpoline uses libopcodes)
 
 ## How to build
