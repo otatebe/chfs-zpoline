@@ -4,7 +4,7 @@ Syscall interception library for [CHFS](https://github.com/otatebe/chfs) using [
 
 ## Dependency
 
-- CHFS
+- CHFS 3.2.0 or later
 - binutils (zpoline uses libopcodes)
 
 ## How to build
@@ -50,7 +50,7 @@ It tests fork, exec and `posix_spawn` with CHFS servers running and the environm
 ## Fork and exec
 
 - The file position of a file in CHFS is shared by the parent and the child after fork, as other file systems.
-- The child of fork connects to the CHFS servers at the first access to CHFS, or just before it creates a thread, so that it can close all file descriptors before exec, e.g., `prterun` of Open MPI.  When it closes them after an access to CHFS, the following access aborts, see #9.
+- The child of fork connects to the CHFS servers at the first access to CHFS, or just before it creates a thread, so that it can close all file descriptors before exec, e.g., `prterun` of Open MPI.  When it closes them after an access to CHFS, the following access aborts, see [#9](https://github.com/otatebe/chfs-zpoline/issues/9).
 - vfork is executed as fork, which is allowed by POSIX.1-2001.  The parent is not suspended until the child calls exec or exits, and changes of the memory by the child are not seen by the parent.
 - File descriptors of regular files and directories in CHFS without `FD_CLOEXEC` are inherited by exec, e.g., `/bin/echo hello > file`, when the new program is also executed with CHFS-zpoline.  The working directory in CHFS is also inherited, e.g., `cd dir && /bin/ls`.  They are passed by a memfd and the environment variable `CHFS_EXEC_FD`.  A program without CHFS-zpoline fails to access the file descriptors by `EBADF`, inherits the memfds as file descriptors, and starts in the working directory of the kernel, which is not changed by `chdir` to a directory in CHFS.  The position of `getdents` of a directory is not inherited.
 - A program starts in the working directory of the kernel.  A relative path is in CHFS when the working directory is in LIBZPDIRS, or always without LIBZPDIRS.  `getcwd` returns the working directory in CHFS after `chdir` to it.
@@ -60,8 +60,8 @@ It tests fork, exec and `posix_spawn` with CHFS servers running and the environm
 
 - The child of fork, or of `posix_spawn` executed as fork, by a thread other than the one that initialized CHFS cannot access CHFS, e.g., by file actions with a path in CHFS.  The access fails, e.g., `write` fails by `EIO`.  It can call exec, which inherits file descriptors of CHFS.
 - When `posix_spawn` is executed as fork, accesses to CHFS by other threads of the parent are blocked until the child calls exec or exits.  The child may deadlock when another thread of the parent holds a lock of the namespace of CHFS-zpoline, e.g., by malloc, as the child of fork.
-- A program executed without CHFS-zpoline cannot change the working directory to a directory only in CHFS, e.g., the daemon of Open MPI on another node started by ssh, and the ranks there start in the home directory.  Without LIBZPDIRS, the path starting with /chfs cannot be used.  `cd dir && exec program` by a shell with CHFS-zpoline works instead.  ssh with CHFS-zpoline aborts, since it closes all file descriptors at start, see #9.  To run Open MPI on several nodes, set the MCA parameter `plm_ssh_agent` to `env -u LD_PRELOAD ssh`.
-- Open MPI 5 sometimes fails in `MPI_Init` by `The gds/shmem2 component attempted to attach to a shared-memory segment at a particular base address, but was given a different one`, about 1 to 3 in 100 runs.  The bitmap of zpoline, 32 TiB placed at a random address, may occupy the address of a shared-memory segment of PMIx chosen by the PMIx server, see #18.  Set the environment variable `PMIX_MCA_gds` to `hash` to avoid it.
+- A program executed without CHFS-zpoline cannot change the working directory to a directory only in CHFS, e.g., the daemon of Open MPI on another node started by ssh, and the ranks there start in the home directory.  Without LIBZPDIRS, the path starting with /chfs cannot be used.  `cd dir && exec program` by a shell with CHFS-zpoline works instead.  ssh with CHFS-zpoline aborts, since it closes all file descriptors at start, see [#9](https://github.com/otatebe/chfs-zpoline/issues/9).  To run Open MPI on several nodes, set the MCA parameter `plm_ssh_agent` to `env -u LD_PRELOAD ssh`.
+- Open MPI 5 sometimes fails in `MPI_Init` by `The gds/shmem2 component attempted to attach to a shared-memory segment at a particular base address, but was given a different one`, about 1 to 3 in 100 runs.  The bitmap of zpoline, 32 TiB placed at a random address, may occupy the address of a shared-memory segment of PMIx chosen by the PMIx server, see [#18](https://github.com/otatebe/chfs-zpoline/issues/18).  Set the environment variable `PMIX_MCA_gds` to `hash` to avoid it.
 - When `posix_spawn` is not executed as fork, the child opens a file, e.g., by `posix_spawn_file_actions_addopen()`, and changes the working directory in the local file system, not in CHFS.
 - After clone with `CLONE_VM` but without `CLONE_VFORK` and `CLONE_THREAD`, which is not used by glibc, the process ID is checked at every system call, and writes to file descriptors of CHFS by the child go to `/dev/null`.
 - `_exit`, exit, exec or fork in a signal handler interrupting access to CHFS of the same thread deadlocks.
